@@ -58,6 +58,8 @@ HOST_ARCH="$(uname -m)"
 XGRAMMAR_REPO="${XGRAMMAR_REPO:-https://github.com/mlc-ai/xgrammar}"
 XGRAMMAR_TAG=v0.2.8
 XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
+TF_ASSETS_URL="${TF_ASSETS_URL:-https://github.com/ashhart/TensorFold/releases/download/v1.3.10/tensorfold-1.3.10-macos-arm64.tar.gz}"
+TF_ASSETS_SHA256="${TF_ASSETS_SHA256:-0ec7f60b3ba2f8159c1f70e7413b37f0ef968f7031a3d62f35c8e074fb3f9a73}"
 case "$HOST_ARCH" in
   x86_64|amd64)
     ZIG_ARCH="x86_64"
@@ -81,7 +83,7 @@ image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null || true
     sed -n "/<<'DOCKERFILE'/,/^DOCKERFILE\$/p" scripts/prepare.sh
-    echo "$TF_REPO $TF_REF sm-$SM cpu-$ZIG_CPU zig-$ZIG_VERSION-$ZIG_ARCH-$ZIG_SHA256 $BUILD_BASE_IMAGE $RUNTIME_BASE_IMAGE xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF"
+    echo "$TF_REPO $TF_REF sm-$SM cpu-$ZIG_CPU zig-$ZIG_VERSION-$ZIG_ARCH-$ZIG_SHA256 $BUILD_BASE_IMAGE $RUNTIME_BASE_IMAGE xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF assets-$TF_ASSETS_SHA256"
   ) | _sha256_stream | cut -c1-12
 }
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-rtx3090-tf}"

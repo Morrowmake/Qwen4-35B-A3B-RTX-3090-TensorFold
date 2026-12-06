@@ -7,7 +7,9 @@
   <a href="https://github.com/Morrowmake/fitq" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/FITQ%20Format-Spec%20%26%20Vectors-D97706?style=for-the-badge" alt="FITQ Format Specification" height="28" /></a>
 </p>
 
-> **[PENDING FINAL BENCHMARKS]** — Final `sparkDash` hero card and optimized `PrefillBench` / `DecodeBench` speed tables will be added once Ampere kernel tuning and final patch export are complete.
+<p align="center">
+  <img src=".github/sparkdash-qwen4-35b-a3b-3p20bpw-rtx3090.webp" alt="Qwen4-35B-A3B 3.20 bpw sparkDash Benchmark on 1× RTX 3090 (24 GB, 350 W stock)" width="100%" />
+</p>
 
 Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake)** (`36.23 GB` on disk; **`13.93 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake)** drafter (`522.6 MB`, `8.00 bpw` `plain8` unrotated) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
 
@@ -26,9 +28,9 @@ cd Qwen4-35B-A3B-RTX-3090-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
-3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
+3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, `3.15 GiB` auto GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
 Stop cleanly with `./stop.sh`. Preview the Docker command without launching via `DRY_RUN=1 ./start.sh`.
 
@@ -65,14 +67,12 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`24 GB` GPU)
 
-After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated; `+38 MiB` live VRAM over `6.00 bpw`, still comfortably `< 24 GiB`), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), a `24 GB` RTX 3090 has **`~8 GiB` free** for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns leftover VRAM to the auto-sized GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
-| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Est. KV + State |
-|---|---|---|---:|
-| **`1 × 256K` `int8` KV *(default)*** | `./start.sh` | `1 × 256K` (`CONTEXT=266240`) | `~3.44 GiB` |
-| **`4 × 128K` `int8` KV** | `PARALLEL=4 CONTEXT=131072 ./start.sh restart` | `4 × 128K` (`512K` total KV tokens) | `~6.9 GiB` |
-| **`8 × 64K` `int8` KV** | `PARALLEL=8 CONTEXT=65536 ./start.sh restart` | `8 × 64K` (`512K` total KV tokens) | `~7.1 GiB` |
-| **`16 × 16K` `int8` KV** | `PARALLEL=16 CONTEXT=16384 ./start.sh restart` | `16 × 16K` (`256K` total KV tokens) | `~4.3 GiB` |
+| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Measured Peak VRAM | Auto GPU Prompt Cache | Headroom Below `24 GiB` |
+|---|---|---|---:|---:|---:|
+| **`1 × 256K` `int8` KV *(default)*** | `./start.sh` | `1 × 256K` (`CONTEXT=266240`) | `19.89 GiB` | `3.15 GiB` | `4.11 GiB` |
+| **`4 × 96K` `int8` KV** | `PARALLEL=4 CONTEXT=98304 ./start.sh restart` | `4 × 96K` (`384K` total KV tokens) | `21.69 GiB` | `1.69 GiB` | `2.31 GiB` |
 
 ---
 
@@ -87,21 +87,28 @@ Measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (
 
 ---
 
-## Performance (`1× RTX 3090`, `24 GB`, `3.20 bpw`, `--kv-cache int8`, DFlash2)
+## Performance (`1× RTX 3090`, `24 GB`, Stock `350 W`, `3.20 bpw`, `--kv-cache int8`, DFlash2)
 
-> **[PENDING FINAL BENCHMARKS]**
-
-### `sparkDash PrefillBench` (`4K–256K`, `--context 266240 --parallel 1`)
+### `sparkDash PrefillBench` (`4K–256K`, `--context 266240 --parallel 1`, `3.15 GiB` auto GPU prompt cache, `19.89 GiB` peak VRAM)
 
 | Context | Actual Prompt Tokens | Prefill Speed (tok/s) | Median TTFT |
 |---|---:|---:|---:|
-| `4K`–`256K` | `[PENDING FINAL BENCHMARKS]` | `[PENDING FINAL BENCHMARKS]` | `[PENDING FINAL BENCHMARKS]` |
+| `4K` | `4,148` | `10,194.9` | `0.44 s` |
+| `8K` | `8,240` | `9,630.8` | `0.89 s` |
+| `16K` | `16,431` | `9,116.9` | `1.83 s` |
+| `32K` | `32,817` | `8,692.4` | `3.81 s` |
+| `64K` | `65,584` | `8,166.9` | `8.06 s` |
+| `128K` | `131,121` | `7,547.7` | `17.40 s` |
+| `256K` | `262,193` | `6,580.4` | `39.88 s` |
 
-### `sparkDash DecodeBench` (`C1–C16`, `--kv-cache int8`, DFlash2)
+### `sparkDash DecodeBench` (`C1–C4` at `96K`, `--context 98304 --parallel 4 --kv-cache int8`, DFlash2, `1.69 GiB` auto GPU prompt cache, `21.69 GiB` peak VRAM)
+`21 / 21` streams OK (`0` failures; `temperature 0.7`, `top-k 20`, `max_tokens 400`, thinking off):
 
 | Concurrency | Prose — Aggregate *(Mean / user)* | Code — Aggregate *(Mean / user)* | Structured — Aggregate *(Mean / user)* |
 |---:|---:|---:|---:|
-| `1`–`16` | `[PENDING FINAL BENCHMARKS]` | `[PENDING FINAL BENCHMARKS]` | `[PENDING FINAL BENCHMARKS]` |
+| `1` | `263.4 tok/s` *(263.4)* | `550.7 tok/s` *(550.7)* | `683.0 tok/s` *(683.0)* |
+| `2` | `448.1 tok/s` *(228.7)* | `854.8 tok/s` *(440.9)* | `1,111.7 tok/s` *(568.6)* |
+| `4` | `640.9 tok/s` *(173.0)* | `1,145.4 tok/s` *(324.1)* | `1,663.1 tok/s` *(436.1)* |
 
 ---
 
@@ -132,5 +139,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — Patch series applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`) *(placeholder until final patch export)*
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).

@@ -122,6 +122,21 @@ RUN --mount=type=cache,id=tensorfold-zig-global,target=/root/.cache/zig \
 RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
     for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md; do \
       if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done
+ARG TF_ASSETS_URL
+ARG TF_ASSETS_SHA256
+RUN curl -fsSL --retry 3 -o /tmp/tf-assets.tar.gz "${TF_ASSETS_URL}" && \
+    echo "${TF_ASSETS_SHA256}  /tmp/tf-assets.tar.gz" | sha256sum -c - && \
+    mkdir -p /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra && \
+    tar -xzf /tmp/tf-assets.tar.gz --strip-components=5 \
+      -C /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra \
+      tensorfold-1.3.10-macos-arm64/share/tensorfold/tokenizers/qwen4-ultra && \
+    rm -f /tmp/tf-assets.tar.gz && \
+    printf '%s\n' \
+      'acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra/tokenizer.json' \
+      '33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0  /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra/chat_template.jinja' \
+      'bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a  /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra/LICENSE.qwen-tokenizer' \
+      '4dd2585c73d0ee8b1640dd6c6524cb9265ca2b0f8a30d3726173df7f5dc861a1  /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra/provenance.json' \
+      | sha256sum -c -
 
 FROM ${RUNTIME_BASE_IMAGE}
 RUN apt-get update && \
@@ -152,6 +167,7 @@ DOCKERFILE
     --build-arg SM="$SM" --build-arg ZIG_CPU="$ZIG_CPU" \
     --build-arg ZIG_VERSION="$ZIG_VERSION" --build-arg ZIG_ARCH="$ZIG_ARCH" --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg XGRAMMAR_REPO="$XGRAMMAR_REPO" --build-arg XGRAMMAR_TAG="$XGRAMMAR_TAG" --build-arg XGRAMMAR_REF="$XGRAMMAR_REF" \
+    --build-arg TF_ASSETS_URL="$TF_ASSETS_URL" --build-arg TF_ASSETS_SHA256="$TF_ASSETS_SHA256" \
     --build-arg PATCHES_HASH="$PATCHES_HASH" \
     -f "$ctx/Dockerfile" "$ctx"
   rm -rf -- "$ctx"; trap - EXIT
@@ -160,7 +176,9 @@ else
 fi
 docker run --rm --network none --entrypoint test "$IMAGE" -x /opt/tensorfold/native/bin/tensorfold-native ||
   die "$IMAGE has no tensorfold-native"
-log "Image $IMAGE: tensorfold-native, embedded sm_$SM kernels, libtfgrammar present"
+docker run --rm --network none --entrypoint test "$IMAGE" -s /opt/tensorfold/native/share/tensorfold/tokenizers/qwen4-ultra/tokenizer.json ||
+  die "$IMAGE is missing pinned Qwen4 tokenizer assets"
+log "Image $IMAGE: tensorfold-native, embedded sm_$SM kernels, libtfgrammar, Qwen4 tokenizer assets present"
 
 if [[ "${MODEL_FETCH:-0}" == 1 ]] && ! [[ -s "$MODEL_DIR/$MODEL_FILE" && -s "$MODEL_DIR/config.json" && -s "$MODEL_DIR/tiktoken.model" ]]; then
   log "$MODEL_LABEL is not complete in $MODEL_DIR: fetching it (~$CKPT_GIB GB, resumable)"

@@ -11,9 +11,7 @@
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
 #   ./start.sh                                                    # 1 x 256K window (CONTEXT=266240), int8 KV, DFlash2
 #   ./start.sh restart                                            # stop, then start again (new args validated before stopping)
-#   PARALLEL=4 CONTEXT=131072 ./start.sh restart                  # 4 x 128K multi-session, int8 KV
-#   PARALLEL=8 CONTEXT=65536 ./start.sh restart                   # 8 x 64K high-concurrency shape, int8 KV
-#   PARALLEL=16 CONTEXT=16384 ./start.sh restart                  # 16 x 16K subagent batch shape, int8 KV
+#   PARALLEL=4 CONTEXT=98304 ./start.sh restart                   # 4 x 96K multi-session, int8 KV, DFlash2
 #   DRAFTS=0 ./start.sh restart                                   # disable drafting (--no-drafts)
 #   DRY_RUN=1 ./start.sh                                          # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
