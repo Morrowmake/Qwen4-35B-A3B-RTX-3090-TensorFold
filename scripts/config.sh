@@ -35,11 +35,11 @@ CKPT_GIB=37
 
 # Standalone DFlash2 drafter (mounted read-only at /models/draft).
 DRAFTS="${DRAFTS:-1}"
-DRAFTER_REPO="${DRAFTER_REPO:-Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake}"
+DRAFTER_REPO="${DRAFTER_REPO:-Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake}"
 DRAFTER_REV="${DRAFTER_REV:-main}"
-DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw}"
-DRAFTER_FILE="${DRAFTER_FILE:-Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake.fitq}"
-DRAFTER_SHA256="${DRAFTER_SHA256:-d93c0dcd9a15c504b8d37e5711d606e96b5907b4be6f27f849ba45ed42f232a1}"
+DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw}"
+DRAFTER_FILE="${DRAFTER_FILE:-Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake.fitq}"
+DRAFTER_SHA256="${DRAFTER_SHA256:-074424d6f9fcefbb37cdaa0cf7af6b54b9cbb2db77738b01c6a3dad7a432ef0d}"
 DRAFTER_MOUNT=/models/draft
 DRAFTER_FETCH="${DRAFTER_FETCH:-1}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo DFlash2; else echo off; fi; }
@@ -104,7 +104,7 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 # 1 GiB VRAM reserve for headless cards; raise to 2-3 if the GPU drives a desktop.
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
-# 13.93 GiB text GPU weights + 0.42 GiB DFlash2 + ~0.65 GiB CUDA/runtime overhead (~15 GiB).
+# 13.93 GiB text GPU weights + 0.49 GiB DFlash2 (8.00 bpw plain8, +38 MiB over 6.00 bpw) + ~0.6 GiB CUDA/runtime overhead (~15 GiB, comfortably < 24 GiB).
 # Qwen4-35B-A3B KV cache (10 full-attention layers, 2 KV heads, head_dim 256 + indexer + pooled):
 #   bf16 = 23,680 B/tok, int8 = 13,600 B/tok, plus ~64 MiB fixed GDN/conv/PLE state per stream.
 WEIGHTS_GIB="${WEIGHTS_GIB:-15}"

@@ -167,7 +167,7 @@ if [[ "${MODEL_FETCH:-0}" == 1 ]] && ! [[ -s "$MODEL_DIR/$MODEL_FILE" && -s "$MO
   ./scripts/fetch.sh "$MODEL_DIR"
 fi
 if [[ "$DRAFTS" == 1 && "${DRAFTER_FETCH:-0}" == 1 ]] && ! [[ -s "$DRAFTER_DIR/$DRAFTER_FILE" && -s "$DRAFTER_DIR/config.json" ]]; then
-  log "The DFlash2 draft model is not complete in $DRAFTER_DIR: fetching it (~456 MB, resumable)"
+  log "The DFlash2 draft model is not complete in $DRAFTER_DIR: fetching it (~523 MB, resumable)"
   ./scripts/fetch.sh drafter "$DRAFTER_DIR"
 fi
 

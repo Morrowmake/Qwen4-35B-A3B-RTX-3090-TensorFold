@@ -9,7 +9,7 @@
 
 > **[PENDING FINAL BENCHMARKS]** — Final `sparkDash` hero card and optimized `PrefillBench` / `DecodeBench` speed tables will be added once Ampere kernel tuning and final patch export are complete.
 
-Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake)** (`36.23 GB` on disk; **`13.93 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake)** drafter (`455.7 MB`) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
+Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake)** (`36.23 GB` on disk; **`13.93 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake)** drafter (`522.6 MB`, `8.00 bpw` `plain8` unrotated) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
 
 > **Have a `64 GB` GPU (`CMP 170HX` / `A100`)?** See [`Morrowmake/Qwen4-35B-A3B-CMP-170HX-TensorFold`](https://github.com/Morrowmake/Qwen4-35B-A3B-CMP-170HX-TensorFold) (`5.00 bpw`, `44.19 GB` disk / `21.35 GiB` GPU weights).
 >
@@ -65,7 +65,7 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`24 GB` GPU)
 
-After `13.93 GiB` text GPU weights, the `0.42 GiB` standalone DFlash2 drafter, runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), a `24 GB` RTX 3090 has **`~8 GiB` free** for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated; `+38 MiB` live VRAM over `6.00 bpw`, still comfortably `< 24 GiB`), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), a `24 GB` RTX 3090 has **`~8 GiB` free** for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Est. KV + State |
 |---|---|---|---:|

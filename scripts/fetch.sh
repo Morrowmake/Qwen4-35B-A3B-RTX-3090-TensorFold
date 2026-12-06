@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Download the Qwen4-35B-A3B FITQ 3.20 bpw checkpoint into MODEL_DIR, or with
-# `drafter` the shared DFlash2 6.00 bpw drafter into DRAFTER_DIR.
+# `drafter` the shared DFlash2 8.00 bpw (plain8) drafter into DRAFTER_DIR.
 # Pure curl, resumable (-C -); SHA-256 is verified by scripts/prepare.sh.
 # Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]   (HF_TOKEN sent when set)
 set -euo pipefail
