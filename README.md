@@ -85,6 +85,19 @@ Measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (
 | Held-out self-generated replies (`48` conversations) | `41,389` | `0.117471` | `0.022522` | `5.22×` | `90.76%` | `99.27%` | `0.682%` |
 | Built-in `fitq eval` benchmark (`48` documents) | `32,102` | `0.095096` | `0.015097` | `6.30×` | `89.48%` | `99.13%` | `0.254%` |
 
+### Served End-to-End Verification (`TensorFold 1.3.10`, `int8` KV + `8.00 bpw` DFlash2)
+
+Measured live through the served OpenAI API (`--kv-cache int8`, FP32 Gated DeltaNet state, live `8.00 bpw` `plain8` DFlash2 drafter, `xgrammar`, model-card sampling `temperature=0.6`, `top_p=0.95`, `top_k=20`, thinking on):
+
+| Benchmark | Result | Details |
+|---|---|---|
+| **`GSM8K-Platinum`** (`1,209` items) | **`98.84%`** (`1,195 / 1,209`) | `0` token-cap hits, `0` loops (`p = 0.27` vs. `5.00 bpw`) |
+| **Long-Context (`16K / 64K / 128K`)** (`180` probes) | **`100.0%`** (`180 / 180`) | `RULER` Multi-Key + 5-Hop Variable Tracking + Zero-Overlap `NoLiMa` (`60/60` at `16K`, `60/60` at `64K`, `60/60` at `128K`, `0` loops) |
+| **`IFEval`** (`541` prompts / `834` instructions) | **`76.89%`** / **`82.97%`** *(strict)* | Official Google checker, thinking on (`80.96%` prompt / `85.97%` instruction loose; `p = 0.75` / `0.92` vs. `5.00 bpw`) |
+| **100-Prompt Loop / JSON Canary** | **`1.0` loop / 100** | **`100%` valid JSON** on all EOS-completed schema prompts (`36 / 36`) |
+
+Across all paired comparisons against the flagship [`5.00 bpw` checkpoint](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake), McNemar exact tests show no statistically significant difference (`p ≥ 0.27` on every suite).
+
 ---
 
 ## Performance (`1× RTX 3090`, `24 GB`, Stock `350 W`, `3.20 bpw`, `--kv-cache int8`, DFlash2)
