@@ -28,7 +28,7 @@ cd Qwen4-35B-A3B-RTX-3090-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch` + `0002-qwen4-sampler-and-gdn-optimizations.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, `3.15 GiB` auto GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
@@ -123,6 +123,24 @@ Across all paired comparisons against the flagship [`5.00 bpw` checkpoint](https
 | `2` | `448.1 tok/s` *(228.7)* | `854.8 tok/s` *(440.9)* | `1,111.7 tok/s` *(568.6)* |
 | `4` | `640.9 tok/s` *(173.0)* | `1,145.4 tok/s` *(324.1)* | `1,663.1 tok/s` *(436.1)* |
 
+### Kernel Optimizations (`patches/0002-qwen4-sampler-and-gdn-optimizations.patch`)
+
+Six Ampere (`sm_80` / `sm_86`) CUDA optimizations layered cleanly on top of `0001-fitq-qwen4-cuda.patch` (`0 B` register spills across all new `sm_86` kernels; `203/203` host unit tests pass):
+1. **Sliced top-k sampler wiring (`cuda_draw.zig`)** + **1-pass `uint4` pigeonhole `slice_top` (`sample_slices.cuh`)**
+2. **Unified 512-thread preloaded-state multi-row GDN (`qwen4_kv8.cu`, `cuda_gdn.zig`)**
+3. **16-row eighth-block narrow `plain8` decode (`fitq_narrow.cuh`, `fitq_dec.cu`, `fitq_p5.zig`, `fitq.zig`)**
+4. **Fused MoE FP32 mix + HC writeback + RMSNorm (`qwen4_hc.cu`, `cuda_hc.zig`, `cuda_fitq.zig`, `cuda_gpu.zig`)**
+5. **Direct-register & Split-K BF16 `hc.down` + `shared.down` (`qwen4_projection.cu`, `cuda_gpu.zig`)**
+
+Interleaved `A1 -> B1 -> A2 -> B2` verification on a stock `350 W` `1× RTX 3090` (`sm_86`, `--context 98304 --parallel 4 --kv-cache int8 --thinking`, `8.00 bpw` DFlash2, `256` completion tokens, `3` reps/cell/leg; `8/8` exactness pass across math, JSON, `4K` needle, and code):
+
+| Cell | Stock (`0001`) `ms/round` | Optimized (`0001 + 0002`) `ms/round` | Round-Time Speedup | Aggregate Throughput (`0001` → `0001 + 0002`) |
+|---|---:|---:|---:|---:|
+| `T=0.7, top_k=20, C=1` | `10.89 ms` | `10.54 ms` | **`+3.28%`** (`-0.35 ms`) | `366.1 → 379.3 tok/s` (**`+3.62%`**) |
+| `T=0.7, top_k=20, C=4` | `20.08 ms` | `19.83 ms` | **`+1.30%`** (`-0.25 ms`) | `675.1 → 689.4 tok/s` (**`+2.12%`**) |
+| `T=0.0, C=1` | `10.39 ms` | `10.26 ms` | **`+1.26%`** (`-0.13 ms`) | `10.53 → 10.22 ms/rnd` (`+3.03%`), `366.4 → 368.1 tok/s` *(12-prompt greedy mean)* |
+| `T=0.0, C=4` | `20.06 ms` | `19.46 ms` | **`+3.07%`** (`-0.60 ms`) | `740.1 → 742.0 tok/s` (**`+0.25%`**) |
+
 ---
 
 ## Configuration & Environment Overrides
@@ -156,5 +174,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) + [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
