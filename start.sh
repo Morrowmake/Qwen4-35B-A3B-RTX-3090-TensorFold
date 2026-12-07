@@ -42,8 +42,8 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
 for v in THINKING DRAFTS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
-[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(none|minimal|low|medium|high|xhigh|max|0(\.[0-9]+)?)$ ]] ||
-  die "REASONING_EFFORT is none, minimal, low, medium, high, xhigh, max or a number in [0, 0.99], not $REASONING_EFFORT"
+[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max|0(\.[0-9]+)?)$ ]] ||
+  die "REASONING_EFFORT is minimal, low, medium, high, xhigh, max or a number in [0, 0.99], not $REASONING_EFFORT (use THINKING=0 to disable thinking)"
 [[ "$KV_DTYPE" =~ ^(bf16|int8)$ ]] || die "KV_DTYPE is bf16 or int8, not $KV_DTYPE"
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
@@ -283,7 +283,8 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
-IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+[[ -n "$IP" ]] || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
 cat <<EOF

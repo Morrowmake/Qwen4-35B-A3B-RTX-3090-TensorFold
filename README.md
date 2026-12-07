@@ -146,6 +146,10 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 
 Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native serve` after the defaults.
 
+### Operational Notes
+- **Prompt cache on multi-turn vs identical retries:** The automatic GPU prompt cache reuses the full cached prefix on follow-up turns that extend a conversation, while an exact byte-identical retry of the same prompt (such as a `max_tokens=1` benchmark probe) logs `cache=ends_inside` and re-prefills.
+- **Native (non-Docker) builds:** If building `tensorfold-native` directly without Docker, place the 4 pinned Qwen4 Ultra release tokenizer assets under `../share/tensorfold/tokenizers/qwen4-ultra/` beside the binary (see [`scripts/prepare.sh`](scripts/prepare.sh)), and run `scripts/fetch.sh drafter "$DRAFTER_DIR"` separately if fetching checkpoints manually.
+
 ---
 
 ## Layout & Licence
