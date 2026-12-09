@@ -28,9 +28,9 @@ cd Qwen4-35B-A3B-RTX-3090-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch` + `0002-qwen4-sampler-and-gdn-optimizations.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, and `0003-qwen4-cuda-vision.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
-3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, `3.15 GiB` auto GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
+3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, `1.35 GiB` auto GPU prompt cache, DFlash2, CUDA vision enabled), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
 Stop cleanly with `./stop.sh`. Preview the Docker command without launching via `DRY_RUN=1 ./start.sh`.
 
@@ -67,12 +67,12 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`24 GB` GPU)
 
-After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns leftover VRAM to the auto-sized GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated), `1.52 GiB` (`1,552 MiB` measured) Qwen4 ViT vision tower + scratch (`VISION=1`, default; pass `VISION=0` for text-only to reclaim `~1.52 GiB` for extra prompt cache), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns leftover VRAM to the auto-sized GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
-| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Measured Peak VRAM | Auto GPU Prompt Cache | Headroom Below `24 GiB` |
+| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Measured VRAM (`VISION=1`) | Auto GPU Prompt Cache (`VISION=1`) | Headroom Below `24 GiB` |
 |---|---|---|---:|---:|---:|
-| **`1 × 256K` `int8` KV *(default)*** | `./start.sh` | `1 × 256K` (`CONTEXT=266240`) | `19.89 GiB` | `3.15 GiB` | `4.11 GiB` |
-| **`4 × 96K` `int8` KV** | `PARALLEL=4 CONTEXT=98304 ./start.sh restart` | `4 × 96K` (`384K` total KV tokens) | `21.69 GiB` | `1.69 GiB` | `2.31 GiB` |
+| **`1 × 256K` `int8` KV *(default)*** | `./start.sh` | `1 × 256K` (`CONTEXT=266240`) | `21.19 GiB` *(20.91 GiB idle; 19.89 GiB text-only)* | `1.35 GiB` *(3.15 GiB `VISION=0`)* | `2.81 GiB` |
+| **`4 × 96K` `int8` KV** | `PARALLEL=4 CONTEXT=98304 ./start.sh restart` | `4 × 96K` (`384K` total KV tokens) | `22.29 GiB` *(21.69 GiB text-only)* | auto *(1.69 GiB `VISION=0`)* | `1.71 GiB` |
 
 ---
 
@@ -155,6 +155,8 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`) |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
+| `VISION` / `VISION_URLS` | `1` / `0` | Enable Qwen4 CUDA vision (`--vision`, `--vision-urls`; pass `VISION=0` for text-only, reclaiming `~1.52 GiB`) |
+| `VISION_MAX_IMAGES` / `VISION_IMAGE_TOKENS` | *(unset)* | Optional per-request image count and per-image token cap (`--vision-max-images`, `--vision-image-tokens`) |
 | `PROMPT_CACHE_GIB` | *(auto)* | Cap GPU prompt cache size in GiB |
 | `HOST_MEM_FLOOR_GIB` | `28` | Pre-flight host RAM floor in GiB (for `~20.5 GB` host-RAM PLE table) |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `1` | VRAM reserve in GiB (raise to `2`–`3` if GPU drives a desktop) |
@@ -174,5 +176,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) + [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), and [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).

@@ -1,0 +1,1804 @@
+diff --git a/zig/build/cuda_engines.zig b/zig/build/cuda_engines.zig
+index 4ff03c707..fd5d1bf77 100644
+--- a/zig/build/cuda_engines.zig
++++ b/zig/build/cuda_engines.zig
+@@ -103,6 +103,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+         },
+     });
+     mod.addImport("qwen4", @import("qwen4.zig").module(b, target, optimize, core));
++    mod.addImport("qwen_vision", qwen_vision);
+     // MOSS-Image's picture host: the family module (denoiser, encoder, decoder, noise, schedule, PNG) and tokenizer
+     mod.addImport("moss_image", b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/cuda.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } }));
+     mod.addImport("tokenizer", core.import_table.get("tokenizer").?);
+diff --git a/zig/build/qwen4.zig b/zig/build/qwen4.zig
+index 603d8f980..82b8e335e 100644
+--- a/zig/build/qwen4.zig
++++ b/zig/build/qwen4.zig
+@@ -96,7 +96,10 @@ pub fn crossBodies(b: *std.Build, parent: *std.Build.Step) void {
+         const family = module(b, target, .Debug, core);
+         const cu = @import("cuda_runtime.zig").runtime(b, target, .Debug, &.{});
+         const root = b.createModule(.{ .root_source_file = b.path("zig/qwen4_cuda_bodies.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cu }, .{ .name = "qwen4", .module = family } } });
+-        root.addImport("lanes", core.import_table.get("lanes").?);
++        const lanes = core.import_table.get("lanes").?;
++        const qwen_vision = b.createModule(.{ .root_source_file = b.path("zig/src/vision/qwen_cuda.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cu }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes } } });
++        root.addImport("lanes", lanes);
++        root.addImport("qwen_vision", qwen_vision);
+         root.addImport("engine_api", core.import_table.get("engine_api").?);
+         const object = b.addObject(.{ .name = b.fmt("qwen4-cuda-{t}", .{arch}), .root_module = root });
+         _ = object.getEmittedBin();
+diff --git a/zig/kernels/cuda/qwen4_kv8.cu b/zig/kernels/cuda/qwen4_kv8.cu
+index dcf700844..adfa1c44c 100644
+--- a/zig/kernels/cuda/qwen4_kv8.cu
++++ b/zig/kernels/cuda/qwen4_kv8.cu
+@@ -41,6 +41,13 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
+     return d < half ? __fsub_rn(__fmul_rn(xn, c), __fmul_rn(xpn, s)) : __fadd_rn(__fmul_rn(xpn, s), __fmul_rn(xn, c));
+ }
+ 
++// Interleaved M-RoPE position for [11, 11, 10] (half = 32): axis = pair % 3 inside prompt [0..n), pos + delta after.
++__device__ __forceinline__ int media_pos(int pos, int d, int half, const int* __restrict__ rope3, int n, int delta) {
++    if (!rope3) return pos + delta;
++    const int axis = (d < half ? d : d - half) % 3;
++    return pos < n ? rope3[axis * n + pos] : pos + delta;
++}
++
+ __device__ __forceinline__ int partner(int d, int half) {
+     return d < half ? d + half : (d < 2 * half ? d - half : d);
+ }
+@@ -126,7 +133,8 @@ __device__ __forceinline__ void attn_prep_i8_body(
+         __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
+         float* __restrict__ KS, float* __restrict__ VS,
+         __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
+-        float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++        float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++        const int* __restrict__ rope3 = nullptr, int media_n = 0, int delta = 0) {
+     __shared__ float scratch[32];
+     __shared__ float xs[HD];
+     __shared__ float smax_k[8];
+@@ -152,7 +160,7 @@ __device__ __forceinline__ void attn_prep_i8_body(
+     const int p = partner(d, HALF);
+     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
+     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), w[p]));
+-    const float roped = rope(xn, xpn, d, HALF, pos, INV);
++    const float roped = rope(xn, xpn, d, HALF, media_pos(pos, d, HALF, rope3, media_n, delta), INV);
+     if (head < NQ) {
+         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = __float2bfloat16_rn(roped);
+     } else if (!index) {
+@@ -198,7 +206,8 @@ __device__ __forceinline__ void attn_prep_i8_body(
+ __device__ __forceinline__ void qsa_pool_body(
+         const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+         int p0, const float* __restrict__ W, const float* __restrict__ INV,
+-        float eps, int R, int DI, int HALF, int RATIO) {
++        float eps, int R, int DI, int HALF, int RATIO,
++        const int* __restrict__ rope3 = nullptr, int media_n = 0, int delta = 0) {
+     __shared__ float scratch[32];
+     __shared__ float xs[256];
+     const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
+@@ -212,7 +221,8 @@ __device__ __forceinline__ void qsa_pool_body(
+     const int p = partner(d, HALF);
+     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), W[d]));
+     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), W[p]));
+-    POOLED[static_cast<long long>(b) * DI + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, RATIO * b, INV));
++    POOLED[static_cast<long long>(b) * DI + d] =
++        __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, rope3, media_n, delta), INV));
+ }
+ 
+ // Tensor-Core QSA indexer scoring for HI=4, DI=128: 4 query rows x 4 heads = 16 M-rows, 64 pooled keys per CTA.
+@@ -1452,6 +1462,52 @@ extern "C" __global__ void __launch_bounds__(256)
+                       IQ, lp6_at<__nv_bfloat16>(LP6, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256)
++    qwen4_attn_prep_i8_media(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
++                             const float* __restrict__ QW, const float* __restrict__ KW,
++                             const float* __restrict__ IW, const float* __restrict__ INV,
++                             __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
++                             float* __restrict__ KS, float* __restrict__ VS,
++                             __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
++                             float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++                             const int* __restrict__ rope3, int media_n, int delta) {
++    attn_prep_i8_body(P, POS0[0] + static_cast<int>(blockIdx.x), blockIdx.x, blockIdx.y,
++                      QW, KW, IW, INV, Q, KC, VC, KS, VS, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF,
++                      rope3, media_n, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++    qwen4_attn_prep_i8_media_pos(const __nv_bfloat16* __restrict__ P, int pos0,
++                                 const float* __restrict__ QW, const float* __restrict__ KW,
++                                 const float* __restrict__ IW, const float* __restrict__ INV,
++                                 __nv_bfloat16* __restrict__ Q, int8_t* __restrict__ KC, int8_t* __restrict__ VC,
++                                 float* __restrict__ KS, float* __restrict__ VS,
++                                 __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC,
++                                 float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++                                 const int* __restrict__ rope3, int media_n, int delta) {
++    attn_prep_i8_body(P, pos0 + static_cast<int>(blockIdx.x), blockIdx.x, blockIdx.y,
++                      QW, KW, IW, INV, Q, KC, VC, KS, VS, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF,
++                      rope3, media_n, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++    qwen4_attn_prep_i8_lanes_delta(const __nv_bfloat16* __restrict__ P, const unsigned long long* __restrict__ LP6,
++                                   const int* __restrict__ LI, const int* __restrict__ LD,
++                                   const float* __restrict__ QW, const float* __restrict__ KW,
++                                   const float* __restrict__ IW, const float* __restrict__ INV,
++                                   __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ IQ,
++                                   float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    const int r = blockIdx.x;
++    const int l = li_lane(LI, r);
++    const int pos = li_shift(LI, l) + r;
++    const int delta = LD ? LD[l] : 0;
++    attn_prep_i8_body(P, pos, r, blockIdx.y, QW, KW, IW, INV, Q,
++                      lp6_at<int8_t>(LP6, l, 0), lp6_at<int8_t>(LP6, l, 1),
++                      lp6_at<float>(LP6, l, 4), lp6_at<float>(LP6, l, 5),
++                      IQ, lp6_at<__nv_bfloat16>(LP6, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF,
++                      nullptr, 0, delta);
++}
++
+ extern "C" __global__ void __launch_bounds__(128)
+     qwen4_qsa_pool_pos(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+                        int pos0, const float* __restrict__ W, const float* __restrict__ INV,
+@@ -1459,6 +1515,14 @@ extern "C" __global__ void __launch_bounds__(128)
+     qsa_pool_body(IKC, POOLED, pos0, W, INV, eps, R, DI, HALF, RATIO);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128)
++    qwen4_qsa_pool_media_pos(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
++                             int pos0, const float* __restrict__ W, const float* __restrict__ INV,
++                             float eps, int R, int DI, int HALF, int RATIO,
++                             const int* __restrict__ rope3, int media_n, int delta) {
++    qsa_pool_body(IKC, POOLED, pos0, W, INV, eps, R, DI, HALF, RATIO, rope3, media_n, delta);
++}
++
+ extern "C" __global__ void __launch_bounds__(128)
+     qwen4_qsa_pool_lanes(const unsigned long long* __restrict__ LP6, const int* __restrict__ LI,
+                          const float* __restrict__ W, const float* __restrict__ INV,
+@@ -1468,6 +1532,16 @@ extern "C" __global__ void __launch_bounds__(128)
+                   li_pos(LI, l), W, INV, eps, li_rows(LI, l), DI, HALF, RATIO);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128)
++    qwen4_qsa_pool_lanes_delta(const unsigned long long* __restrict__ LP6, const int* __restrict__ LI,
++                               const int* __restrict__ LD, const float* __restrict__ W, const float* __restrict__ INV,
++                               float eps, int DI, int HALF, int RATIO) {
++    const int l = blockIdx.y;
++    const int delta = LD ? LD[l] : 0;
++    qsa_pool_body(lp6_at<__nv_bfloat16>(LP6, l, 2), lp6_at<__nv_bfloat16>(LP6, l, 3),
++                  li_pos(LI, l), W, INV, eps, li_rows(LI, l), DI, HALF, RATIO, nullptr, 0, delta);
++}
++
+ extern "C" __global__ void __launch_bounds__(128)
+     qwen4_qsa_scores_tc(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+                         const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+diff --git a/zig/qwen4_core_host.zig b/zig/qwen4_core_host.zig
+index 6a66341cb..31a5c1bb8 100644
+--- a/zig/qwen4_core_host.zig
++++ b/zig/qwen4_core_host.zig
+@@ -28,3 +28,4 @@ pub const rope_freq = @import("src/core/rope_freq.zig");
+ pub const tfq6_format = @import("tfq3_format").tfq6;
+ pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;
+ pub const fitq = @import("src/core/fitq.zig");
++pub const qwen_vl = @import("src/core/qwen_vl/qwen_vl.zig");
+diff --git a/zig/src/families/qwen4/cuda_attention.zig b/zig/src/families/qwen4/cuda_attention.zig
+index 7e3ec4775..26ebc1300 100644
+--- a/zig/src/families/qwen4/cuda_attention.zig
++++ b/zig/src/families/qwen4/cuda_attention.zig
+@@ -34,7 +34,7 @@ pub const Geometry = struct {
+         return std.math.add(usize, try std.math.mul(usize, g.top, g.ratio), g.ratio);
+     }
+ };
+-pub const Call = struct { rows: usize, start: usize, capacity: usize, eps: f32, gate: bool = true };
++pub const Call = struct { rows: usize, start: usize, capacity: usize, eps: f32, gate: bool = true, media: ?@import("media.zig").View = null };
+ pub const LaneMeta = struct {
+     kc: u64,
+     vc: u64,
+@@ -127,11 +127,18 @@ pub fn Kernels(comptime cuda: type) type {
+         batch: cuda.Module,
+         kv8: ?cuda.Module = null,
+         f: [names.len]cuda.Function = undefined,
++        prep_media: ?cuda.Function = null,
++        pool_media: ?cuda.Function = null,
+         prep_i8: ?cuda.Function = null,
++        prep_i8_media: ?cuda.Function = null,
+         prep_i8_pos: ?cuda.Function = null,
++        prep_i8_media_pos: ?cuda.Function = null,
+         prep_i8_lanes: ?cuda.Function = null,
++        prep_i8_lanes_delta: ?cuda.Function = null,
+         pool_pos: ?cuda.Function = null,
++        pool_media_pos: ?cuda.Function = null,
+         pool_lanes: ?cuda.Function = null,
++        pool_lanes_delta: ?cuda.Function = null,
+         scores_tc: ?cuda.Function = null,
+         scores_tc_pos: ?cuda.Function = null,
+         scores_tc_pos_16: ?cuda.Function = null,
+@@ -169,6 +176,8 @@ pub fn Kernels(comptime cuda: type) type {
+                 if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
+             }
+             try out.f[4].allowDynamicShared(shared);
++            out.prep_media = a.function("fn_attn_prep_media") catch null;
++            out.pool_media = a.function("fn_qsa_pool_media") catch null;
+             if (kv8_img.len > 0) {
+                 var k8 = try cuda.Module.load(d, kv8_img);
+                 errdefer k8.unload();
+@@ -224,10 +233,15 @@ pub fn Kernels(comptime cuda: type) type {
+                 out.split_ws = cuda.DeviceBuffer.alloc(d, split_ws_bytes) catch null;
+                 out.kv8 = k8;
+                 out.prep_i8 = prep;
++                out.prep_i8_media = k8.function("qwen4_attn_prep_i8_media") catch null;
+                 out.prep_i8_pos = prep_pos;
++                out.prep_i8_media_pos = k8.function("qwen4_attn_prep_i8_media_pos") catch null;
+                 out.prep_i8_lanes = prep_lanes;
++                out.prep_i8_lanes_delta = k8.function("qwen4_attn_prep_i8_lanes_delta") catch null;
+                 out.pool_pos = pool_pos;
++                out.pool_media_pos = k8.function("qwen4_qsa_pool_media_pos") catch null;
+                 out.pool_lanes = pool_lanes;
++                out.pool_lanes_delta = k8.function("qwen4_qsa_pool_lanes_delta") catch null;
+                 out.scores_tc = scores_tc;
+                 out.scores_tc_pos = scores_tc_pos;
+                 out.scores_tc_pos_16 = scores_tc_pos_16;
+@@ -293,12 +307,28 @@ pub fn Kernels(comptime cuda: type) type {
+             ptrs(&a, &.{ pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], pointers[10], pointers[11] });
+             a.add(p.eps);
+             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+-            try k.go(s, 0, .{ p.rows, g.heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
++            if (p.media) |m| {
++                const prep_m = k.prep_media orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(prep_m, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++            } else {
++                try k.go(s, 0, .{ p.rows, g.heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
++            }
+             a = .{};
+             ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
+             a.add(p.eps);
+             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
+-            try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
++            if (p.media) |m| {
++                const pool_m = k.pool_media orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(pool_m, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++            } else {
++                try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
++            }
+             a = .{};
+             ptrs(&a, &.{ pointers[10], pointers[12], pointers[1], pointers[13] });
+             ints(&a, &.{ z.score_stride, g.index_heads, g.ratio, g.top });
+@@ -370,13 +400,29 @@ pub fn Kernels(comptime cuda: type) type {
+             ptrs(&a, &.{ pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], scale_ptrs[0], scale_ptrs[1], pointers[10], pointers[11] });
+             a.add(p.eps);
+             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+-            try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 }, .shared = 0 }, s, &a);
++            if (p.media) |m| {
++                const prep_m = k.prep_i8_media orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(prep_m, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 }, .shared = 0 }, s, &a);
++            } else {
++                try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 }, .shared = 0 }, s, &a);
++            }
+ 
+             a = .{};
+             ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
+             a.add(p.eps);
+             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
+-            try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
++            if (p.media) |m| {
++                const pool_m = k.pool_media orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(pool_m, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++            } else {
++                try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
++            }
+ 
+             const max_complete = (p.start + p.rows) / g.ratio;
+             const is_dense = max_complete <= g.top;
+@@ -469,7 +515,15 @@ pub fn Kernels(comptime cuda: type) type {
+             ptrs(&a, &.{ pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], scale_ptrs[0], scale_ptrs[1], pointers[10], pointers[11] });
+             a.add(p.eps);
+             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+-            try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++            if (p.media) |m| {
++                const prep_m = k.prep_i8_media_pos orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(prep_m, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++            } else {
++                try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++            }
+ 
+             a = .{};
+             ptrs(&a, &.{ pointers[11], pointers[12] });
+@@ -477,7 +531,15 @@ pub fn Kernels(comptime cuda: type) type {
+             ptrs(&a, &.{ pointers[5], pointers[6] });
+             a.add(p.eps);
+             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
+-            try cuda.launch.launch(pool_fn, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++            if (p.media) |m| {
++                const pool_m = k.pool_media_pos orelse return error.Qwen4AttentionContext;
++                a.add(m.rope);
++                a.add(@as(c_int, @intCast(m.n)));
++                a.add(@as(c_int, m.delta));
++                try cuda.launch.launch(pool_m, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++            } else {
++                try cuda.launch.launch(pool_fn, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++            }
+ 
+             const max_complete = (p.start + p.rows) / g.ratio;
+             const is_dense = max_complete <= g.top;
+@@ -671,13 +733,15 @@ pub fn Kernels(comptime cuda: type) type {
+             gate: bool,
+             lp6_ptr: u64,
+             li_ptr: u64,
++            ld_ptr: u64,
+             num_lanes: usize,
+             views: [23]View,
+         ) !void {
+             if (s.d != k.attention.d) return error.Qwen4AttentionContext;
+             if (num_lanes == 0 or num_lanes > max_lanes or batch.total_rows == 0 or batch.total_rows > 4096) return error.Qwen4AttentionShape;
+-            const prep_fn = k.prep_i8_lanes orelse return error.Qwen4AttentionContext;
+-            const pool_fn = k.pool_lanes orelse return error.Qwen4AttentionContext;
++            const use_delta = ld_ptr != 0 and k.prep_i8_lanes_delta != null and k.pool_lanes_delta != null;
++            const prep_fn = if (use_delta) k.prep_i8_lanes_delta.? else (k.prep_i8_lanes orelse return error.Qwen4AttentionContext);
++            const pool_fn = if (use_delta) k.pool_lanes_delta.? else (k.pool_lanes orelse return error.Qwen4AttentionContext);
+             const scores_fn = k.scores_tc_lanes orelse return error.Qwen4AttentionContext;
+             const select_fn = k.select_lanes orelse return error.Qwen4AttentionContext;
+             const chunks_fn = k.chunks_i8_lanes orelse return error.Qwen4AttentionContext;
+@@ -697,13 +761,21 @@ pub fn Kernels(comptime cuda: type) type {
+             }
+ 
+             var a: cuda.Args = .{};
+-            ptrs(&a, &.{ pointers[0], lp6_ptr, li_ptr, pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[10] });
++            if (use_delta) {
++                ptrs(&a, &.{ pointers[0], lp6_ptr, li_ptr, ld_ptr, pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[10] });
++            } else {
++                ptrs(&a, &.{ pointers[0], lp6_ptr, li_ptr, pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[10] });
++            }
+             a.add(eps);
+             ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+             try cuda.launch.launch(prep_fn, .{ .grid = .{ .x = @intCast(batch.total_rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+ 
+             a = .{};
+-            ptrs(&a, &.{ lp6_ptr, li_ptr, pointers[5], pointers[6] });
++            if (use_delta) {
++                ptrs(&a, &.{ lp6_ptr, li_ptr, ld_ptr, pointers[5], pointers[6] });
++            } else {
++                ptrs(&a, &.{ lp6_ptr, li_ptr, pointers[5], pointers[6] });
++            }
+             a.add(eps);
+             ints(&a, &.{ g.index_dim, g.rotary / 2, g.ratio });
+             try cuda.launch.launch(pool_fn, .{ .grid = .{ .x = @intCast(batch.max_rows / g.ratio + 2), .y = @intCast(num_lanes), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+diff --git a/zig/src/families/qwen4/cuda_gpu.zig b/zig/src/families/qwen4/cuda_gpu.zig
+index 78b1f7b03..37df8ad49 100644
+--- a/zig/src/families/qwen4/cuda_gpu.zig
++++ b/zig/src/families/qwen4/cuda_gpu.zig
+@@ -35,7 +35,7 @@ pub fn Gpu(comptime C: type) type {
+         pub const Cuda = C;
+         pub const has_cuda_graph = @hasDecl(C, "keyed_graph");
+         pub const kind: @import("native_admission.zig").Backend = .cuda;
+-        pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8, kv8: []const u8 = &.{}, dflash2: []const u8 = &.{} };
++        pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8, kv8: []const u8 = &.{}, dflash2: []const u8 = &.{}, vision: []const u8 = &.{} };
+         experts: ?Routed = null,
+         tfp6: ?Tfp6 = null,
+         fitq: ?Fitq = null,
+@@ -103,6 +103,8 @@ pub fn Gpu(comptime C: type) type {
+         tap_mod: ?C.Module = null,
+         tap_copy_fn: ?C.Function = null,
+         tap_hc_fn: ?C.Function = null,
++        vision_mod: ?C.Module = null,
++        splice_fn: ?C.Function = null,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
+             try b.enter();
+@@ -172,6 +174,12 @@ pub fn Gpu(comptime C: type) type {
+                 out.tap_hc_fn = try tm.function("q4_df2_tap_hc_reduce");
+                 out.tap_mod = tm;
+             }
++            if (images.vision.len > 0) {
++                var vm = try C.Module.load(b.driver, images.vision);
++                errdefer vm.unload();
++                out.splice_fn = try vm.function("tf_qv_splice");
++                out.vision_mod = vm;
++            }
+             return out;
+         }
+         pub fn loadExperts(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
+@@ -262,6 +270,7 @@ pub fn Gpu(comptime C: type) type {
+                 k.batch.unload();
+                 k.attention.unload();
+             }
++            if (g.vision_mod) |*vm| vm.unload();
+             if (g.tap_mod) |*tm| tm.unload();
+             if (g.rope) |b| g.backend.release(b);
+             g.* = undefined;
+@@ -1926,10 +1935,30 @@ pub fn Gpu(comptime C: type) type {
+                 done += take;
+             }
+         }
++        pub fn spliceMedia(g: *Self, m: @import("media.zig").View, out: Tensor, at: usize, copies: usize) !void {
++            if (at >= m.n or out.rows == 0) return;
++            if (m.width * copies != out.width) return error.Qwen4HcGeometry;
++            try g.flushAllPending();
++            const f = g.splice_fn orelse return error.Qwen4DeviceContext;
++            const out_addr = try out.buffer.at(out.offset);
++            var a: C.Args = .{};
++            a.add(m.features);
++            a.add(m.src);
++            a.add(out_addr);
++            a.add(@as(i32, @intCast(at)));
++            a.add(@as(i32, @intCast(m.n)));
++            a.add(@as(i32, @intCast(m.width)));
++            a.add(@as(i32, @intCast(copies)));
++            try C.launch.launch(f, .{
++                .grid = .{ .x = @intCast(out.rows), .y = @intCast((out.width + 255) / 256), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, g.backend.stream, &a);
++        }
+         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+             var problem: cfg.Problem = .{};
+             const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
+-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false };
++            const st_media: ?@import("media.zig").View = if (@hasField(@TypeOf(state.*), "media")) state.media else null;
++            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false, .media = st_media };
+             const z = try @import("cuda_attention.zig").sizes(geometry, p);
+             const l = state.layout.layers[layer];
+             const mark = scratch.used;
+@@ -2026,6 +2055,7 @@ pub fn Gpu(comptime C: type) type {
+             capacity: usize,
+             lp6_ptr: u64,
+             li_ptr: u64,
++            ld_ptr: u64,
+             num_lanes: usize,
+             x: Tensor,
+             y: Tensor,
+@@ -2056,7 +2086,7 @@ pub fn Gpu(comptime C: type) type {
+                 buffers[i] = x.buffer;
+                 views[i] = .{ .buffer = &buffers[i], .offset = 0, .len = 0 };
+             }
+-            try g.attention.?.encodeInt8Batched(g.backend.stream, geometry, batch, capacity, g.c.eps, false, lp6_ptr, li_ptr, num_lanes, views);
++            try g.attention.?.encodeInt8Batched(g.backend.stream, geometry, batch, capacity, g.c.eps, false, lp6_ptr, li_ptr, ld_ptr, num_lanes, views);
+             try g.encodeOutputGate(views[20], x, &w.qn.buffer, y);
+         }
+         pub fn ple(g: *Self, scratch: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 7e107c18d..ac44de855 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -114,6 +114,7 @@ pub fn Engine(comptime G: type) type {
+         gdn_offs: [cfg.max_layers]usize = @splat(0),
+         qsa_lp6_offs: [cfg.max_layers]usize = @splat(0),
+         qsa_li_offs: [cfg.max_layers]usize = @splat(0),
++        qsa_ld_off: usize = 0,
+         ple_lane_offs: [cfg.max_layers]usize = @splat(0),
+         gdn_stride: usize,
+         lp6_stride: usize,
+@@ -166,6 +167,8 @@ pub fn Engine(comptime G: type) type {
+                     pos += ple_lane_stride;
+                 }
+             }
++            const qsa_ld_off = pos;
++            pos += align64((@import("cuda_attention.zig").max_lanes + 1) * @sizeOf(i32));
+             const descs_len = pos - descs_start;
+             // Isolated dummy QSA KV scratch for bucket-padded verify rows (placed after descs so never HtoD uploaded).
+             const dummy_kv_rows: usize = 32;
+@@ -202,6 +205,7 @@ pub fn Engine(comptime G: type) type {
+                 .gdn_offs = gdn_offs,
+                 .qsa_lp6_offs = qsa_lp6_offs,
+                 .qsa_li_offs = qsa_li_offs,
++                .qsa_ld_off = qsa_ld_off,
+                 .ple_lane_offs = ple_lane_offs,
+                 .gdn_stride = gdn_stride,
+                 .lp6_stride = lp6_stride,
+@@ -741,7 +745,7 @@ pub fn Engine(comptime G: type) type {
+             try slot.state.beginCompact(tokens, e.layer_scratch, 0, slot.state.live_slot, true, null);
+             const use_final = e.trace == null and G.kind == .cuda;
+             if (use_final) slot.state.final_only = true;
+-            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .last_row_only = use_final };
++            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .last_row_only = use_final, .media = slot.state.media, .media_at = slot.state.base_pos };
+             if (e.tap_count > 0) {
+                 ops.taps = .{
+                     .layers = e.tap_layers[0..e.tap_count],
+@@ -795,7 +799,12 @@ pub fn Engine(comptime G: type) type {
+                 if (use_final) item.state.final_only = true;
+                 off += item.tokens.len;
+             }
+-            const replay_batched = (comptime has_cuda_graph) and use_final and e.o.kv_int8 and
++            var replay_boundary_3d = false;
++            for (items) |item| if (item.state.media) |m| if (m.needs3d(item.state.base_pos, e.c.index_ratio)) {
++                replay_boundary_3d = true;
++                break;
++            };
++            const replay_batched = (comptime has_cuda_graph) and use_final and e.o.kv_int8 and !replay_boundary_3d and
+                 items.len >= 1 and items.len <= @import("cuda_attention.zig").max_lanes and count <= @min(e.plan.rows, 256);
+             if (comptime has_cuda_graph) {
+                 if (replay_batched) {
+@@ -875,6 +884,8 @@ pub fn Engine(comptime G: type) type {
+                         }
+                         if (stage.ple_present[li]) ple_lanes_dev[li] = stage.dev.ptr + stage.ple_lane_offs[li];
+                     }
++                    const ld_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[stage.qsa_ld_off .. stage.qsa_ld_off + items.len * 4]));
++                    for (items, 0..) |item, idx| ld_slice[idx] = if (item.state.media) |m| m.delta else 0;
+                     try stage.dev.uploadAsync(stage.descs_start, stage.host[stage.descs_start .. stage.descs_start + stage.descs_len], e.backend.stream.handle);
+                     var tmp_offs: Ops.LayerOffs = .{};
+                     var bc: Ops.BatchedCtx = .{
+@@ -888,6 +899,7 @@ pub fn Engine(comptime G: type) type {
+                         .gdn_dev_off = stage.gdn_offs,
+                         .qsa_lp6_dev = qsa_lp6_dev,
+                         .qsa_li_dev = qsa_li_dev,
++                        .qsa_ld_dev = stage.dev.ptr + stage.qsa_ld_off,
+                         .ple_lanes_dev = ple_lanes_dev,
+                         .ple_dev_off = stage.ple_lane_offs,
+                         .stage_dev = &stage.dev,
+@@ -1002,8 +1014,13 @@ pub fn Engine(comptime G: type) type {
+                 }
+             }
+ 
++            var has_boundary_3d = false;
++            for (items) |item| if (item.state.media) |m| if (m.needs3d(item.state.base_pos, e.c.index_ratio)) {
++                has_boundary_3d = true;
++                break;
++            };
+             const graph_max_rows: usize = @min(e.plan.rows, 256);
+-            const use_staged_graph = (comptime has_cuda_graph) and e.trace == null and e.o.kv_int8 and
++            const use_staged_graph = (comptime has_cuda_graph) and e.trace == null and e.o.kv_int8 and !has_boundary_3d and
+                 items.len >= 1 and items.len <= @import("cuda_attention.zig").max_lanes and count <= graph_max_rows;
+ 
+             const logits: Tensor = if (comptime has_cuda_graph) blk: {
+@@ -1288,6 +1305,9 @@ pub fn Engine(comptime G: type) type {
+                         }
+                     }
+                 }
++                const ld_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, stage.host[stage.qsa_ld_off .. stage.qsa_ld_off + qsa_meta_n * 4]));
++                for (items, 0..) |item, idx| ld_slice[idx] = if (item.state.media) |m| m.delta else 0;
++                if (pad_rows > 0) ld_slice[items.len] = 0;
+                 try stage.dev.uploadAsync(stage.descs_start, stage.host[stage.descs_start .. stage.descs_start + stage.descs_len], e.backend.stream.handle);
+ 
+                 var bc: Ops.BatchedCtx = .{
+@@ -1301,6 +1321,7 @@ pub fn Engine(comptime G: type) type {
+                     .gdn_dev_off = stage.gdn_offs,
+                     .qsa_lp6_dev = qsa_lp6_dev,
+                     .qsa_li_dev = qsa_li_dev,
++                    .qsa_ld_dev = stage.dev.ptr + stage.qsa_ld_off,
+                     .ple_lanes_dev = ple_lanes_dev,
+                     .ple_dev_off = stage.ple_lane_offs,
+                     .stage_dev = &stage.dev,
+@@ -1772,6 +1793,7 @@ pub fn Engine(comptime G: type) type {
+             try e.awaitReplay();
+             _ = try e.own(&slot.state);
+             if (slot.state.rows != 0) try e.keep(slot, 0);
++            slot.state.media = null;
+             slot.leased = false;
+             slot.has_logits = false;
+         }
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index af11a6305..e456ad02f 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -38,6 +38,7 @@ pub fn Ops(comptime G: type) type {
+             gdn_dev_off: [cfg.max_layers]usize = @splat(0),
+             qsa_lp6_dev: [cfg.max_layers]u64 = @splat(0),
+             qsa_li_dev: [cfg.max_layers]u64 = @splat(0),
++            qsa_ld_dev: u64 = 0,
+             ple_lanes_dev: [cfg.max_layers]u64 = @splat(0),
+             ple_dev_off: [cfg.max_layers]usize = @splat(0),
+             stage_dev: *const B.Buffer,
+@@ -60,6 +61,8 @@ pub fn Ops(comptime G: type) type {
+         cur_layer: usize = 0,
+         cur_boundary: graph.Boundary = .attention,
+         batched: if (has_batched_cuda) ?*BatchedCtx else void = if (has_batched_cuda) null else {},
++        media: ?@import("media.zig").View = null,
++        media_at: usize = 0,
+         taps: ?TapCapture = null,
+         replay: ?ReplayCapture = null,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+@@ -116,6 +119,11 @@ pub fn Ops(comptime G: type) type {
+                         try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(wide));
+                     }
+                 }
++                if (o.media) |m| {
++                    if (@hasDecl(G, "spliceMedia") and o.media_at < m.n) {
++                        try o.gpu.spliceMedia(m, h, o.media_at, streams);
++                    }
++                }
+             }
+             try o.note(null, "", "embed", h);
+             o.hidden = h;
+@@ -341,7 +349,7 @@ pub fn Ops(comptime G: type) type {
+             const did_batched = if (comptime has_batched_cuda) blk: {
+                 if (o.batched) |bc| {
+                     if (@hasDecl(@TypeOf(state.*), "segments")) {
+-                        try o.gpu.indexedInt8Batched(o.scratch, w, bc.qsa_batch, bc.capacity, bc.qsa_lp6_dev[layer], bc.qsa_li_dev[layer], bc.num_lanes, input, out);
++                        try o.gpu.indexedInt8Batched(o.scratch, w, bc.qsa_batch, bc.capacity, bc.qsa_lp6_dev[layer], bc.qsa_li_dev[layer], bc.qsa_ld_dev, bc.num_lanes, input, out);
+                         break :blk true;
+                     }
+                 }
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 10077cd93..a3eb42957 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -9,10 +9,23 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         const Self = @This();
+         pub const Stream = L.Stream;
+         pub const Snap = @import("snapshot.zig").Snapshot(B);
+-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
++        pub const StreamMedia = struct {
++            view: @import("media.zig").View,
++            ctx: *anyopaque,
++            deinit_fn: *const fn (*anyopaque) void,
++            pub fn deinit(sm: *StreamMedia) void {
++                sm.deinit_fn(sm.ctx);
++            }
++        };
++        pub const VisionHook = struct {
++            ctx: *anyopaque,
++            encode_fn: *const fn (*anyopaque, []const u32, []const L.stream.Image, usize) anyerror!StreamMedia,
++        };
++        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, media: ?StreamMedia = null };
+         a: std.mem.Allocator,
+         e: *E,
+         d: *D,
++        vision: ?VisionHook = null,
+         lanes: []Lane,
+         next_handle: u64 = 1,
+         key: [32]u8,
+@@ -25,6 +38,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
+         }
+         pub fn deinitDrained(l: *Self) void {
++            for (l.lanes) |*lane| {
++                if (lane.media) |*m| {
++                    m.deinit();
++                    lane.media = null;
++                }
++            }
+             l.a.free(l.lanes);
+             l.* = undefined;
+         }
+@@ -41,7 +60,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         }
+         pub fn backend(l: *Self) be.Backend {
+             const has_taps = @hasDecl(E.Gpu, "recordTap");
+-            return .{ .ptr = l, .keep_before_shared_draft = (E.Gpu.kind == .cuda), .vtable = &.{
++            return .{ .ptr = l, .warm_images = (l.vision == null), .keep_before_shared_draft = (E.Gpu.kind == .cuda), .vtable = &.{
+                 .prefill = prefill,
+                 .prefill_step = step,
+                 .cancel_prefill = cancelPrefill,
+@@ -72,12 +91,25 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         pub fn acquire(l: *Self, s: *L.Stream) !*Lane {
+             if (!l.e.healthy()) return error.Qwen4EngineFailed;
+             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
+-            if (s.images.len > 0 or s.embedding != null) return error.Qwen4TextOnly;
++            if (s.embedding != null) return error.Qwen4TextOnly;
++            if (s.images.len > 0 and l.vision == null) return error.Qwen4TextOnly;
+             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
+             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
+             for (l.lanes) |*lane| if (lane.stream == null) {
+                 const slot = try l.e.lease();
+                 lane.* = .{ .stream = s, .slot = slot };
++                errdefer {
++                    if (lane.media) |*m| {
++                        l.e.backend.drain() catch {
++                            l.e.fail();
++                        };
++                        m.deinit();
++                    }
++                    l.e.release(slot) catch {
++                        l.e.fail();
++                    };
++                    lane.* = .{};
++                }
+                 if (s.reuse.saved) |ptr| {
+                     const snap: *Snap = @ptrCast(@alignCast(ptr));
+                     l.restore(lane, snap) catch |err| {
+@@ -89,6 +121,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                     };
+                 }
+                 lane.filled = slot.state.pos;
++                if (s.images.len > 0) {
++                    const vh = l.vision.?;
++                    const sm = try vh.encode_fn(vh.ctx, s.prompt(), s.images, lane.filled);
++                    lane.media = sm;
++                    slot.state.media = sm.view;
++                }
+                 s.cached = @intCast(lane.filled);
+                 s.fill_at.store(@intCast(lane.filled), .release);
+                 return lane;
+@@ -359,9 +397,17 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         fn release(p: *anyopaque, s: *L.Stream) void {
+             const l = self(p);
+             const lane = l.find(s) catch return;
++            var media = lane.media;
++            lane.media = null;
++            if (media != null) {
++                l.e.backend.drain() catch {
++                    l.e.fail();
++                };
++            }
+             l.e.release(lane.slot.?) catch {
+                 l.e.fail();
+             };
++            if (media) |*m| m.deinit();
+             lane.* = .{};
+         }
+         fn captureCount(p: *anyopaque) u64 {
+diff --git a/zig/src/families/qwen4/media.zig b/zig/src/families/qwen4/media.zig
+new file mode 100644
+index 000000000..b980aee83
+--- /dev/null
++++ b/zig/src/families/qwen4/media.zig
+@@ -0,0 +1,75 @@
++//! Device-independent multimodal prompt descriptors for Qwen4 (3D M-RoPE positions, image splice pointers, and delta math).
++const std = @import("std");
++
++/// Borrowed device pointers and M-RoPE bounds for a single multimodal stream.
++pub const View = struct {
++    features: u64 = 0,
++    src: u64 = 0,
++    rope: u64 = 0,
++    n: usize = 0,
++    delta: i32 = 0,
++    width: usize = 0,
++    last_image_end: usize = 0,
++
++    /// True when a pass starting at `base_pos` may still need 3D M-RoPE (`rope3` lookup rather than scalar `pos + delta`),
++    /// including a QSA pooled block whose first token falls inside the visual span.
++    pub fn needs3d(v: View, base_pos: usize, ratio: usize) bool {
++        if (base_pos < v.last_image_end) return true;
++        if (ratio > 1) {
++            const block_start = (base_pos / ratio) * ratio;
++            if (block_start < v.last_image_end) return true;
++        }
++        return false;
++    }
++};
++
++/// Interleaved M-RoPE axis for pair `i` under Qwen4's `[11, 11, 10]` section layout (`rotary_dim = 64`, `half = 32`).
++pub fn mropeAxis(pair: usize) usize {
++    return pair % 3;
++}
++
++/// Host reference of `media_pos` in `qwen4_kv8.cu` and `flashnext_attn.cu`.
++pub fn positionAt(pos: usize, pair: usize, rope3: ?[]const i32, n: usize, delta: i32) i32 {
++    if (rope3) |r| {
++        if (pos < n) return r[mropeAxis(pair) * n + pos];
++    }
++    return @as(i32, @intCast(pos)) + delta;
++}
++
++test "Qwen4 media: interleaved M-RoPE [11, 11, 10] axes, scalar collapse after visual prefix, and pooled boundary check" {
++    var counts = [_]usize{ 0, 0, 0 };
++    for (0..32) |pair| counts[mropeAxis(pair)] += 1;
++    try std.testing.expectEqualSlices(usize, &.{ 11, 11, 10 }, &counts);
++
++    // Prompt length 10 with a 2x3 image at tokens 2..8 (gh=4, gw=6 -> h=2, w=3, tokens=6, max(h,w)=3 -> delta = 5 - 8 = -3).
++    const n: usize = 10;
++    const delta: i32 = -3;
++    const rope3 = [_]i32{
++        // T axis (0..9)
++        0, 1, 2, 2, 2, 2, 2, 2, 5, 6,
++        // H axis (0..9)
++        0, 1, 2, 2, 2, 3, 3, 3, 5, 6,
++        // W axis (0..9)
++        0, 1, 2, 3, 4, 2, 3, 4, 5, 6,
++    };
++    // Image token at pos=6 (row 1, col 1 of 2x3 grid): T=2, H=3, W=3.
++    try std.testing.expectEqual(@as(i32, 2), positionAt(6, 0, &rope3, n, delta));
++    try std.testing.expectEqual(@as(i32, 3), positionAt(6, 1, &rope3, n, delta));
++    try std.testing.expectEqual(@as(i32, 3), positionAt(6, 2, &rope3, n, delta));
++    // Post-image prompt text token (pos=8) and decode token (pos=12) collapse identically to pos + delta across all axes.
++    for ([_]usize{ 8, 9, 10, 12 }) |p| {
++        for (0..32) |pair| {
++            try std.testing.expectEqual(@as(i32, @intCast(p)) + delta, positionAt(p, pair, &rope3, n, delta));
++        }
++    }
++    // Boundary check for pooled QSA blocks (ratio = 4).
++    const view: View = .{ .n = n, .delta = delta, .last_image_end = 8 };
++    try std.testing.expect(view.needs3d(0, 4));
++    try std.testing.expect(view.needs3d(7, 4));
++    try std.testing.expect(!view.needs3d(8, 4));
++    try std.testing.expect(!view.needs3d(10, 4));
++    // Planted boundary case: image ends at 9 (inside block 8..12) -> decode at pos=10 still needs 3D for block start 8.
++    const unaligned: View = .{ .n = 10, .delta = delta, .last_image_end = 9 };
++    try std.testing.expect(unaligned.needs3d(10, 4));
++    try std.testing.expect(!unaligned.needs3d(12, 4));
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 103f26ebe..577e3d6e8 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -7,7 +7,7 @@ pub fn refusal(o: anytype) ?[]const u8 {
+ }
+ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+-    if (o.vision != null) return "Qwen4: --vision needs a published dense image schema";
++    if (o.vision != null and backend != .cuda) return "Qwen4: --vision is supported on CUDA only";
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (@hasField(@TypeOf(o), "kv_int8") and o.kv_int8 and backend != .cuda) return "Qwen4: --kv-cache int8 is supported on CUDA only";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+@@ -35,8 +35,14 @@ pub fn dflash2ReserveBytes(streams: usize, prefill_step: usize, window: usize, h
+     return weights_bytes +| scratch_bytes +| rings_bytes +| taps_bytes;
+ }
+ 
++/// Honest GPU memory reserve for Qwen4 vision: tower weights + bounded scratch + per-stream image features & M-RoPE tables.
++pub fn visionReserveBytes(tower_bytes: u64, streams: usize, image_tokens: u32, hidden: usize, context: usize) u64 {
++    const per_stream: u64 = (@as(u64, image_tokens) * @as(u64, hidden) * 2) +| (@as(u64, 16) * @as(u64, context));
++    return tower_bytes +| (@as(u64, streams) *| per_stream);
++}
++
+ /// Automatic GPU prompt-cache budget when `--prompt-cache-gib` is omitted: claims leftover room after
+-/// engine weights/KV/scratch, drawer, drafter reserve, and CUDA graph headroom, capped at 8 GiB.
++/// engine weights/KV/scratch, drawer, drafter/vision reserves, and CUDA graph headroom, capped at 8 GiB.
+ pub fn autoPromptCacheBytes(room: u64, device_bytes: u64, draw_bytes: u64, draft_reserve: u64, graph_headroom: u64) u64 {
+     const max_auto_cache: u64 = @as(u64, 8) << 30;
+     const used = device_bytes +| draw_bytes +| draft_reserve +| graph_headroom;
+@@ -49,6 +55,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+     const D = P.Drawer;
+     const has_drafter = @hasDecl(P, "Drafter") and @hasDecl(P, "openDrafter");
+     const DrafterPtr = if (has_drafter) ?*P.Drafter else ?*anyopaque;
++    const has_vision = @hasDecl(P, "Vision") and @hasDecl(P, "checkVision") and @hasDecl(P, "openVision");
++    const VisionPtr = if (has_vision) ?*P.Vision else ?*anyopaque;
+     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
+     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
+     const cuda_prefill_cap: usize = @import("native_admission.zig").max_rows;
+@@ -58,6 +66,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         p: ?*P = null,
+         e: ?*E = null,
+         d: D = undefined,
++        vision: VisionPtr = null,
+         adapter: A = undefined,
+         drafter: DrafterPtr = null,
+         drafted: L.drafted.Drafted = undefined,
+@@ -179,6 +188,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 c.context;
+             const cap = try @import("serve_context.zig").choose(o.context, c.context, default_context, p);
+             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
++            const vision_tower_bytes: u64 = if (o.vision) |vo| blk_v: {
++                if (comptime !has_vision) return error.Qwen4TextOnly;
++                break :blk_v try P.checkVision(a, io, o.dir, &c, vo, p);
++            } else 0;
+             h.p = try P.open(a, io, o);
+             const platform = h.p.?;
+             const room = try platform.room(a, io);
+@@ -212,8 +225,13 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                         dflash2ReserveBytes(streams, try_step, window, c.hidden, drafter_bytes)
+                     else
+                         0;
++                    const vision_reserve: u64 = if (o.vision) |vo|
++                        visionReserveBytes(vision_tower_bytes, streams, vo.image_tokens, c.hidden, cap)
++                    else
++                        0;
++                    const extra_reserve = try std.math.add(u64, draft_reserve, vision_reserve);
+                     const headroom = stepHeadroom(try_step, forced_step != null);
+-                    const overhead = try std.math.add(u64, try std.math.add(u64, draw, draft_reserve), headroom);
++                    const overhead = try std.math.add(u64, try std.math.add(u64, draw, extra_reserve), headroom);
+                     if (overhead > room - try_cache) {
+                         last_err = error.Qwen4PathDoesNotFit;
+                         continue;
+@@ -236,7 +254,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                                 (@as(u64, 192) << 20) + @as(u64, streams) * (@as(u64, 16) << 20)
+                             else
+                                 0;
+-                            cache = autoPromptCacheBytes(room, eng.plan.device, draw, draft_reserve, graph_headroom);
++                            cache = autoPromptCacheBytes(room, eng.plan.device, draw, extra_reserve, graph_headroom);
+                         }
+                         break;
+                     } else |err| {
+@@ -263,6 +281,15 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.drawer_ready = true;
+             h.adapter = try A.init(a, e, &h.d);
+             h.adapter_ready = true;
++            var vision_offer: ?Api.Vision = null;
++            if (comptime has_vision) {
++                if (o.vision) |vo| {
++                    const vis = try platform.openVision(a, io, o.dir, e, vo);
++                    h.vision = vis;
++                    h.adapter.vision = vis.hook(A.VisionHook, A.StreamMedia);
++                    vision_offer = vis.offer(vo);
++                }
++            }
+             h.hooks = .{ .adapter = &h.adapter };
+             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+             h.store_ready = true;
+@@ -291,7 +318,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.o.effectivePrefillStep()), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.fitq != null) (if (e.o.kv_int8) "Qwen4 MoE, FITQ 1.0 A8 weights, int8 KV" else "Qwen4 MoE, FITQ 1.0 A8 weights") else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.o.effectivePrefillStep()), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .vision = vision_offer, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.fitq != null) (if (e.o.kv_int8) "Qwen4 MoE, FITQ 1.0 A8 weights, int8 KV" else "Qwen4 MoE, FITQ 1.0 A8 weights") else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+             h.host.cache = if (cache > 0) &h.store else null;
+@@ -304,9 +331,14 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             return h.e.?.healthy() and h.p.?.healthy();
+         }
+         fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
++            if (comptime has_vision) {
++                if (@hasDecl(P.Vision, "explain")) {
++                    if (P.Vision.explain(err)) |text| return text;
++                }
++            }
+             return switch (err) {
+                 error.Qwen4Context => "the prompt and reply exceed --context",
+-                error.Qwen4TextOnly => "Qwen4 serves text only",
++                error.Qwen4TextOnly => "Qwen4 serves text only; pass --vision to enable images",
+                 error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
+                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
+                 else => null,
+@@ -356,6 +388,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.adapter.deinitDrained();
+                 h.adapter_ready = false;
+             }
++            if (comptime has_vision) {
++                if (h.vision) |v| {
++                    v.deinit();
++                    h.vision = null;
++                }
++            }
+             if (h.drawer_ready) {
+                 h.d.deinitDrained();
+                 h.drawer_ready = false;
+diff --git a/zig/src/families/qwen4/native_host_test.zig b/zig/src/families/qwen4/native_host_test.zig
+index 8bc717d0c..ae928c9c0 100644
+--- a/zig/src/families/qwen4/native_host_test.zig
++++ b/zig/src/families/qwen4/native_host_test.zig
+@@ -198,3 +198,21 @@ test "Qwen4 native host: honest DFlash2 reserve and automatic leftover prompt-ca
+     try t.expectEqual(@as(u64, 0), nh.autoPromptCacheBytes(20 * gib, 20 * gib, 1 * mib, r_4x512, 256 * mib));
+     try t.expectEqual(8 * gib, nh.autoPromptCacheBytes(62 * gib, 30 * gib, 1 * mib, r_4x512, 256 * mib));
+ }
++
++test "Qwen4 native host: --vision admission allows CUDA, refuses Metal, and reserves tower + per-stream media VRAM" {
++    const nh = @import("native_host.zig");
++    const open_vis: Api.Open = .{ .dir = "d", .model_type = "qwen4", .vision = .{} };
++    try t.expect(nh.refusalFor(open_vis, .cuda) == null);
++    try t.expect(nh.refusalFor(open_vis, .metal) != null);
++
++    const tower_bytes: u64 = 1552 << 20; // ~1.52 GiB (852 MiB weights + 700 MiB scratch)
++    const r1 = nh.visionReserveBytes(tower_bytes, 1, 4096, 2048, 266240);
++    try t.expectEqual(tower_bytes + 4096 * 2048 * 2 + 16 * 266240, r1);
++    const r8 = nh.visionReserveBytes(tower_bytes, 8, 4096, 2048, 266240);
++    try t.expectEqual(tower_bytes + 8 * (4096 * 2048 * 2 + 16 * 266240), r8);
++    // RTX 3090 1x256K with DFlash2 + full 4096-token vision still leaves positive auto prompt-cache headroom.
++    const dr8: u64 = 522_635_968;
++    const dflash = nh.dflash2ReserveBytes(1, 1024, 8, 2048, dr8);
++    const cache_vis = nh.autoPromptCacheBytes(23_154 << 20, 19_100 << 20, 1 << 20, dflash + r1, 208 << 20);
++    try t.expect(cache_vis > (1500 << 20) and cache_vis < (2500 << 20));
++}
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index 56dcd242a..64bfa1509 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -35,6 +35,7 @@ pub const cuda_storage = @import("cuda_storage.zig");
+ pub const metal_storage = @import("metal_storage.zig");
+ pub const state_layout = @import("state_layout.zig");
+ pub const state = @import("state.zig");
++pub const media = @import("media.zig");
+ pub const snapshot = @import("snapshot.zig");
+ pub const hc_layout = @import("hc_layout.zig");
+ pub const hc_native_contract = @import("hc_native_contract.zig");
+@@ -80,6 +81,7 @@ test {
+     _ = @import("device_weights_test.zig");
+     _ = @import("state_layout_test.zig");
+     _ = @import("state_test.zig");
++    _ = media;
+     _ = @import("batch_state_test.zig");
+     _ = @import("engine_test.zig");
+     _ = @import("numeric_engine_test.zig");
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index ccb9ffdf5..ec950efb9 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -38,6 +38,7 @@ pub fn State(comptime B: type) type {
+         rows: usize = 0,
+         phase: Phase = .empty,
+         base_valid: bool = false,
++        media: ?@import("media.zig").View = null,
+         recorded: [cfg.max_layers]bool = @splat(false),
+         /// Allocation alone queues no writes; reset initializes the frame after ownership has transferred.
+         pub fn open(a: std.mem.Allocator, backend: *B, c: *const cfg.Config, capacity: usize, window: usize, budget: u64) !Self {
+@@ -133,6 +134,7 @@ pub fn State(comptime B: type) type {
+             s.base_valid = false;
+             s.backup_slot = null;
+             s.compact_verified = false;
++            s.media = null;
+             s.phase = .ready;
+         }
+         pub fn layers(s: *const Self) usize {
+diff --git a/zig/src/native/qwen4_cuda.zig b/zig/src/native/qwen4_cuda.zig
+index bc256193f..a72303d34 100644
+--- a/zig/src/native/qwen4_cuda.zig
++++ b/zig/src/native/qwen4_cuda.zig
+@@ -4,6 +4,7 @@ const C = @import("cuda");
+ const Api = @import("engine_api");
+ const L = @import("lanes");
+ const F = @import("qwen4").family;
++const V = @import("qwen4_cuda_vision.zig");
+ const G = F.cuda_gpu.Gpu(C);
+ const B = G.Storage;
+ const P = struct {
+@@ -11,6 +12,7 @@ const P = struct {
+     pub const Engine = F.engine.Engine(G);
+     pub const Drawer = F.cuda_draw.Drawer(C, L, B);
+     pub const Drafter = F.cuda_dflash2.Drafter(C, Engine, L);
++    pub const Vision = V.Vision;
+     a: std.mem.Allocator,
+     driver: C.Driver,
+     context: C.Context,
+@@ -46,7 +48,7 @@ const P = struct {
+     }
+     const Loader = struct {
+         pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, problem: *F.Problem) !G {
+-            return G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple, .kv8 = C.kernels.qwen4_kv8, .dflash2 = C.kernels.qwen4_dflash2 }, .hf);
++            return G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple, .kv8 = C.kernels.qwen4_kv8, .dflash2 = C.kernels.qwen4_dflash2, .vision = C.kernels.qwen_vision }, .hf);
+         }
+     };
+     pub fn loader(_: *Self) Loader {
+@@ -58,6 +60,13 @@ const P = struct {
+     pub fn openDrafter(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, e: *Engine) !*Drafter {
+         return Drafter.open(a, io, dir, e, C.kernels.qwen4_dflash2);
+     }
++    pub fn checkVision(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const F.Config, vo: Api.VisionOpen, p: *F.Problem) !u64 {
++        return V.check(a, io, dir, c, vo, p);
++    }
++    pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, e: *Engine, vo: Api.VisionOpen) !*Vision {
++        const fitq_file = if (e.reader.fitq) |*f| f else null;
++        return Vision.open(a, io, &p.driver, p.storage.stream, dir, fitq_file, &e.c, vo);
++    }
+     pub fn healthy(p: *const Self) bool {
+         return p.context.healthy();
+     }
+@@ -95,11 +104,21 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
+     };
+     var p: F.Problem = .{};
+     return Native.open(gpa, io, o, &p) catch |err| {
++        if (V.Vision.explain(err)) |text| {
++            problem.* = text;
++            return null;
++        }
+         problem.* = try std.fmt.allocPrint(a, "Qwen4 CUDA refused {s}: {s}", .{ if (p.name().len > 0) p.name() else "native load", @errorName(err) });
+         return null;
+     };
+ }
+ 
++pub const visionBytes = V.visionBytes;
++
+ test "slide admission: qwen4_cuda refuses before checkpoint or device access" {
+     try @import("slide_open_test.zig").check(open, "CUDA", &.{ "qwen4", "qwen4_text" });
+ }
++
++test {
++    _ = V;
++}
+diff --git a/zig/src/native/qwen4_cuda_vision.zig b/zig/src/native/qwen4_cuda_vision.zig
+new file mode 100644
+index 000000000..5c6f86479
+--- /dev/null
++++ b/zig/src/native/qwen4_cuda_vision.zig
+@@ -0,0 +1,318 @@
++//! Qwen4 CUDA vision tower adapter over the shared Qwen-VL CUDA tower (`zig/src/vision/qwen_cuda.zig`).
++const std = @import("std");
++const core = @import("core");
++const cuda = @import("cuda");
++const api = @import("engine_api");
++const lanes = @import("lanes");
++const shared = @import("qwen_vision");
++const F = @import("qwen4").family;
++
++pub const Limits = shared.media.Limits;
++
++/// Patch capacity for a single tower encode call, bounded by `--vision-image-tokens` (4 patches per merged token).
++pub fn patchCap(image_tokens: u32) usize {
++    const per_tok: usize = shared.merge * shared.merge;
++    const want = std.math.mul(usize, @as(usize, image_tokens), per_tok) catch shared.max_patches;
++    return @min(shared.max_patches, @max(per_tok, want));
++}
++
++/// Device bytes taken by the vision tower weights + scratch for `vo`; 0 when the checkpoint has no `vision_config`.
++pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, vo: api.VisionOpen) !u64 {
++    const settings = (try shared.Settings.read(a, io, dir)) orelse return 0;
++    const cap = patchCap(vo.image_tokens);
++    return @as(u64, shared.Tower.weightBytes(settings.tower)) + @as(u64, shared.Tower.scratchBytes(settings.tower, cap));
++}
++
++/// Validates `--vision` limits, checkpoint vision config, M-RoPE geometry, and marker ids before any CUDA work.
++/// Returns the static tower bytes (weights + bounded scratch).
++pub fn check(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const F.Config, vo: api.VisionOpen, p: *F.Problem) !u64 {
++    const limits: Limits = .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images };
++    try shared.media.checkLimits(limits);
++    const settings = (try shared.Settings.read(a, io, dir)) orelse {
++        _ = try api.visionGate(true, false);
++        unreachable;
++    };
++    const tc = settings.tower;
++    if (tc.out_hidden != c.hidden or c.rotary != 64) {
++        _ = p.reject("vision_config") catch {};
++        return error.UnsupportedQwenVision;
++    }
++    var marks: [4]u32 = undefined;
++    var count: usize = 0;
++    for ([_]?u32{ tc.image_token, tc.video_token, tc.vision_start, tc.vision_end }) |mark| if (mark) |id| {
++        marks[count] = id;
++        count += 1;
++    };
++    for (marks[0..count], 0..) |id, i| {
++        if (id >= c.vocab) {
++            _ = p.reject("vision_config") catch {};
++            return error.UnsupportedQwenVision;
++        }
++        for (marks[0..i]) |prior| if (prior == id) {
++            _ = p.reject("vision_config") catch {};
++            return error.UnsupportedQwenVision;
++        };
++    }
++    const cap = patchCap(limits.image_tokens);
++    return @as(u64, shared.Tower.weightBytes(tc)) + @as(u64, shared.Tower.scratchBytes(tc, cap));
++}
++
++pub const Vision = struct {
++    a: std.mem.Allocator,
++    io: std.Io,
++    tower: *shared.Tower,
++    processor: core.qwen_vl.Config,
++    encoder: shared.media.Encoder,
++    limits: Limits,
++    marks: struct { open: u32, image: u32, close: u32 },
++    mark_ids: [3]u32,
++
++    pub fn open(
++        a: std.mem.Allocator,
++        io: std.Io,
++        d: *const cuda.Driver,
++        s: cuda.Stream,
++        dir: []const u8,
++        fitq_file: ?*const core.fitq.File,
++        c: *const F.Config,
++        vo: api.VisionOpen,
++    ) !*Vision {
++        var problem: F.Problem = .{};
++        const tower_bytes = try check(a, io, dir, c, vo, &problem);
++        const settings = (try shared.Settings.read(a, io, dir)).?;
++        const tc = settings.tower;
++        const limits: Limits = .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images };
++        const cap = patchCap(limits.image_tokens);
++
++        const self = try a.create(Vision);
++        errdefer a.destroy(self);
++        const tower = if (fitq_file) |file|
++            try shared.Tower.loadFitq(a, d, s, file, tc, cap)
++        else
++            try shared.Tower.loadBounded(a, io, d, s, dir, tc, cap);
++        errdefer tower.deinit();
++        const splice = try tower.mod.function("tf_qv_splice");
++        self.* = .{
++            .a = a,
++            .io = io,
++            .tower = tower,
++            .processor = settings.processor,
++            .limits = limits,
++            .marks = .{ .open = tc.vision_start, .image = tc.image_token, .close = tc.vision_end },
++            .mark_ids = .{ tc.vision_start, tc.image_token, tc.vision_end },
++            .encoder = .{
++                .ctx = self,
++                .config = tc,
++                .driver = d,
++                .stream = s,
++                .splice = splice,
++                .encode = encode,
++            },
++        };
++        std.log.info("qwen4: image tower loaded ({d:.2} GiB with scratch for {d} image tokens a request)", .{
++            @as(f64, @floatFromInt(tower_bytes)) / (1 << 30),
++            limits.image_tokens,
++        });
++        return self;
++    }
++
++    fn encode(ptr: *anyopaque, pixels: []const f32, grids: []const shared.Grid, out: u64) anyerror!void {
++        const self: *Vision = @ptrCast(@alignCast(ptr));
++        try self.tower.encode(pixels, grids, out);
++    }
++
++    pub fn deinit(v: *Vision) void {
++        v.tower.deinit();
++        v.a.destroy(v);
++    }
++
++    pub fn prepare(v: *Vision, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
++        if (max_tokens == 0 or max_tokens > v.limits.image_tokens) return error.BadImageLimits;
++        const settings: shared.Settings = .{ .tower = v.encoder.config, .processor = v.processor };
++        const p = try settings.prepare(v.io, a, bytes, max_tokens);
++        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
++    }
++
++    fn prepareFn(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const v: *Vision = @ptrCast(@alignCast(ctx));
++        return v.prepare(a, bytes, max_tokens);
++    }
++
++    pub fn offer(v: *Vision, vo: api.VisionOpen) api.Vision {
++        // Qwen4's chat template writes <|vision_start|><|image_pad|><|vision_end|> around each image part.
++        return .{
++            .ctx = v,
++            .prepare = prepareFn,
++            .image_token = v.marks.image,
++            .markers = &v.mark_ids,
++            .wrap = null,
++            .image_tokens = v.limits.image_tokens,
++            .max_images = v.limits.max_images,
++            .image_share = vo.image_share,
++            .explain = explain,
++        };
++    }
++
++    const OwnedMedia = struct {
++        a: std.mem.Allocator,
++        media: shared.media.Media,
++
++        fn deinitFn(ptr: *anyopaque) void {
++            const o: *OwnedMedia = @ptrCast(@alignCast(ptr));
++            o.media.deinit();
++            const a = o.a;
++            a.destroy(o);
++        }
++    };
++
++    pub fn hook(v: *Vision, comptime VisionHook: type, comptime StreamMedia: type) VisionHook {
++        const cb = struct {
++            fn encodeStream(ctx: *anyopaque, ids: []const u32, images: []const lanes.stream.Image, from: usize) anyerror!StreamMedia {
++                const self: *Vision = @ptrCast(@alignCast(ctx));
++                const owned = try self.a.create(OwnedMedia);
++                errdefer self.a.destroy(owned);
++                owned.* = .{
++                    .a = self.a,
++                    .media = try shared.media.Media.init(self.a, self.encoder, ids, images, self.limits, from),
++                };
++                const mv = owned.media.view();
++                var last_end: usize = 0;
++                for (owned.media.plan.runs) |r| {
++                    const end = @as(usize, r.at) + r.tokens();
++                    if (end > last_end) last_end = end;
++                }
++                return .{
++                    .view = .{
++                        .features = mv.features,
++                        .src = mv.src,
++                        .rope = mv.rope,
++                        .n = mv.n,
++                        .delta = mv.delta,
++                        .width = mv.width,
++                        .last_image_end = last_end,
++                    },
++                    .ctx = owned,
++                    .deinit_fn = OwnedMedia.deinitFn,
++                };
++            }
++        }.encodeStream;
++        return .{ .ctx = v, .encode_fn = cb };
++    }
++
++    pub fn explain(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.BadImageLimits, error.BadImageCount => "image count or row budget exceeds the configured limits",
++            error.BadImageGrid, error.BadImagePatches, error.BadImagePlaceholders => "image rows do not match the prompt placeholders",
++            error.QwenVideoUnsupported => "Qwen4 CUDA --vision serves images only; video input is unsupported",
++            error.VisionWithoutTower => api.visionWords("this Qwen4 checkpoint", error.VisionWithoutTower),
++            error.UnsupportedQwenVision => "unsupported Qwen4 vision tower configuration",
++            else => core.qwen_vl.geometry.problem(err),
++        };
++    }
++};
++
++test "Qwen4 CUDA vision: check validates config, scales VRAM with image_tokens, and refuses missing/mismatched towers" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(dir);
++
++    const good_cfg =
++        \\{
++        \\  "model_type": "qwen4_moe",
++        \\  "image_token_id": 248056,
++        \\  "video_token_id": 248057,
++        \\  "vision_start_token_id": 248053,
++        \\  "vision_end_token_id": 248054,
++        \\  "text_config": {
++        \\    "model_type": "qwen4_moe_text",
++        \\    "hidden_size": 2048,
++        \\    "vocab_size": 248320,
++        \\    "num_hidden_layers": 1,
++        \\    "moe_intermediate_size": 512,
++        \\    "shared_expert_intermediate_size": 512,
++        \\    "num_experts": 256,
++        \\    "num_experts_per_tok": 8,
++        \\    "norm_topk_prob": true,
++        \\    "max_position_embeddings": 4096,
++        \\    "rms_norm_eps": 1e-6,
++        \\    "hidden_act": "silu",
++        \\    "attention_bias": false,
++        \\    "attn_output_gate": true,
++        \\    "mamba_ssm_dtype": "float32",
++        \\    "num_attention_heads": 16,
++        \\    "num_key_value_heads": 2,
++        \\    "head_dim": 256,
++        \\    "linear_num_key_heads": 16,
++        \\    "linear_num_value_heads": 32,
++        \\    "linear_key_head_dim": 128,
++        \\    "linear_value_head_dim": 128,
++        \\    "linear_conv_kernel_dim": 4,
++        \\    "hc_count": 4,
++        \\    "hc_lowrank": 256,
++        \\    "indexer_n_heads": 4,
++        \\    "indexer_kv_heads": 1,
++        \\    "indexer_head_dim": 128,
++        \\    "indexer_budget": 2048,
++        \\    "indexer_compress_ratio": 4,
++        \\    "output_gate_type": "sigmoid",
++        \\    "layer_types": ["full_attention"],
++        \\    "rope_parameters": {
++        \\      "rope_type": "default",
++        \\      "rope_theta": 10000000,
++        \\      "partial_rotary_factor": 0.25,
++        \\      "mrope_interleaved": true,
++        \\      "mrope_section": [11, 11, 10]
++        \\    }
++        \\  },
++        \\  "vision_config": {
++        \\    "model_type": "qwen4_moe_vision",
++        \\    "depth": 27,
++        \\    "hidden_size": 1152,
++        \\    "num_heads": 16,
++        \\    "intermediate_size": 4304,
++        \\    "out_hidden_size": 2048,
++        \\    "patch_size": 16,
++        \\    "spatial_merge_size": 2,
++        \\    "temporal_patch_size": 2,
++        \\    "in_channels": 3,
++        \\    "num_position_embeddings": 2304,
++        \\    "hidden_act": "gelu_pytorch_tanh",
++        \\    "deepstack_visual_indexes": []
++        \\  }
++        \\}
++    ;
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = good_cfg });
++    var problem: F.Problem = .{};
++    var mc = try F.config.parse(a, good_cfg, &problem);
++    defer mc.deinit();
++
++    const full_bytes = try check(a, io, dir, &mc, .{ .image_tokens = 4096, .max_images = 4 }, &problem);
++    const small_bytes = try check(a, io, dir, &mc, .{ .image_tokens = 1024, .max_images = 4 }, &problem);
++    try std.testing.expectEqual(full_bytes, try visionBytes(a, io, dir, .{ .image_tokens = 4096, .max_images = 4 }));
++    try std.testing.expect(small_bytes < full_bytes);
++    // 27-layer 1152-wide tower weights alone are ~851 MiB; full 16384-patch arena is ~1.52 GiB.
++    try std.testing.expect(full_bytes > (@as(u64, 1500) << 20) and full_bytes < (@as(u64, 1650) << 20));
++    try std.testing.expect(small_bytes > (@as(u64, 1000) << 20) and small_bytes < (@as(u64, 1150) << 20));
++
++    // Planted control 1: bad image limits fail closed before reading weights.
++    try std.testing.expectError(error.BadImageLimits, check(a, io, dir, &mc, .{ .image_tokens = 0, .max_images = 4 }, &problem));
++    try std.testing.expectError(error.BadImageLimits, check(a, io, dir, &mc, .{ .image_tokens = 4097, .max_images = 4 }, &problem));
++    try std.testing.expectError(error.BadImageLimits, check(a, io, dir, &mc, .{ .image_tokens = 1024, .max_images = 65 }, &problem));
++
++    // Planted control 2: mismatched out_hidden_size refuses cleanly.
++    const bad_width = try std.mem.replaceOwned(u8, a, good_cfg, "\"out_hidden_size\": 2048", "\"out_hidden_size\": 4096");
++    defer a.free(bad_width);
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = bad_width });
++    try std.testing.expectError(error.UnsupportedQwenVision, check(a, io, dir, &mc, .{}, &problem));
++
++    // Planted control 3: checkpoint without vision_config refuses with VisionWithoutTower.
++    const no_vis =
++        \\{"model_type": "qwen4_text", "hidden_size": 2048}
++    ;
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = no_vis });
++    try std.testing.expectEqual(@as(u64, 0), try visionBytes(a, io, dir, .{}));
++    try std.testing.expectError(error.VisionWithoutTower, check(a, io, dir, &mc, .{}, &problem));
++}
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index d3d81b04f..15f9ab3f9 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -197,6 +197,7 @@ pub const Tower = struct {
+     f: Fns,
+     lib: lt.Library,
+     arena: DeviceBuffer,
++    patch_cap: usize = max_patches,
+     at: usize = 0,
+     scratch: u64 = 0,
+     patch_w: u64 = 0,
+@@ -213,24 +214,50 @@ pub const Tower = struct {
+ 
+     /// The checkpoint's vision tensors (bf16) on stream `s`; the patch convolution's weight as [C, T, y, x] rows.
+     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config) !*Tower {
++        return loadBounded(gpa, io, d, s, dir, c, max_patches);
++    }
++
++    /// Like `load`, sizing scratch for at most `patch_cap` patches (`4 <= patch_cap <= max_patches`).
++    pub fn loadBounded(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config, patch_cap: usize) !*Tower {
++        const cap = @min(max_patches, @max(@as(usize, merge * merge), patch_cap));
++        const t = try initShell(gpa, d, s, c, cap);
++        errdefer t.deinit();
++        try weights.load(gpa, io, dir, c, t);
++        try t.finishInit(c, cap);
++        return t;
++    }
++
++    /// Loads `model.visual.*` directly from an already-opened FITQ 1.0 file with scratch sized for `patch_cap` patches.
++    pub fn loadFitq(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, file: *const core.fitq.File, c: Config, patch_cap: usize) !*Tower {
++        const cap = @min(max_patches, @max(@as(usize, merge * merge), patch_cap));
++        const t = try initShell(gpa, d, s, c, cap);
++        errdefer t.deinit();
++        try weights.loadFitq(gpa, file, c, t);
++        try t.finishInit(c, cap);
++        return t;
++    }
++
++    fn initShell(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, c: Config, cap: usize) !*Tower {
+         const t = try gpa.create(Tower);
+         errdefer gpa.destroy(t);
+-        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined };
++        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined, .patch_cap = cap };
+         t.lib = try lt.Library.open();
+         errdefer t.lib.close();
+         t.mod = try cuda.Module.load(d, cuda.kernels.qwen_vision);
+         errdefer t.mod.unload();
+         inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
+         if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
+-        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
++        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, cap));
+         errdefer t.arena.free();
+         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
+-        try weights.load(gpa, io, dir, c, t);
++        return t;
++    }
++
++    fn finishInit(t: *Tower, c: Config, cap: usize) !void {
+         var inv: [72 / 4]f32 = undefined;
+         invFreq(inv[0 .. c.headDim() / 4], c.headDim());
+         t.inv = try t.put(std.mem.sliceAsBytes(inv[0 .. c.headDim() / 4]));
+-        t.scratch = try t.take(scratchBytes(c, max_patches));
+-        return t;
++        t.scratch = try t.take(scratchBytes(c, cap));
+     }
+ 
+     pub fn deinit(t: *Tower) void {
+@@ -298,7 +325,7 @@ pub const Tower = struct {
+             if (g.h == 0 or g.w == 0 or g.h % merge != 0 or g.w % merge != 0) return error.BadImageGrid;
+             n += @as(usize, g.h) * g.w;
+         }
+-        if (n == 0 or n > max_patches or pixels.len != n * patch_width) return error.BadImagePatches;
++        if (n == 0 or n > t.patch_cap or pixels.len != n * patch_width) return error.BadImagePatches;
+         const gpa = t.gpa;
+         const c = t.c;
+         const out_hidden = c.out_hidden;
+@@ -324,7 +351,7 @@ pub const Tower = struct {
+             at += len;
+         }
+         var cur: u64 = t.scratch;
+-        const end = t.scratch + scratchBytes(c, max_patches);
++        const end = t.scratch + scratchBytes(c, t.patch_cap);
+         const take_ = struct {
+             fn f(p: *u64, len: usize) u64 {
+                 const r = p.*;
+diff --git a/zig/src/vision/qwen_cuda_test.zig b/zig/src/vision/qwen_cuda_test.zig
+index d7da641bf..aa43d62c7 100644
+--- a/zig/src/vision/qwen_cuda_test.zig
++++ b/zig/src/vision/qwen_cuda_test.zig
+@@ -140,6 +140,7 @@ const M = struct {
+         t.s = .{ .d = d, .handle = encoder };
+         t.c = .{ .hidden = 64, .heads = 1, .depth = 1, .intermediate = 64, .out_hidden = 2560, .image_token = 50, .video_token = 51, .vision_start = 52, .vision_end = 53 };
+         t.scratch = 0x100000;
++        t.patch_cap = v.max_patches;
+         t.blocks = std.mem.zeroes(@TypeOf(t.blocks));
+         inline for (@typeInfo(@TypeOf(t.f)).@"struct".field_names) |name| @field(t.f, name) = .{ .d = d, .handle = null };
+     }
+diff --git a/zig/src/vision/qwen_cuda_weights.zig b/zig/src/vision/qwen_cuda_weights.zig
+index 4036022db..24998c1ac 100644
+--- a/zig/src/vision/qwen_cuda_weights.zig
++++ b/zig/src/vision/qwen_cuda_weights.zig
+@@ -17,6 +17,143 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: anytype, sin
+     try reader.copy(gpa, c, sink);
+ }
+ 
++/// Loads `model.visual.*` directly from an already-opened FITQ 1.0 file (exact BF16 and int8row/unrotated plain8).
++pub fn loadFitq(gpa: std.mem.Allocator, file: *const core.fitq.File, c: anytype, sink: anytype) !void {
++    var reader: FitqReader = .{ .file = file };
++    try reader.copy(gpa, c, sink);
++}
++
++fn bf16(v: f32) u16 {
++    const b: u32 = @bitCast(v);
++    if (std.math.isNan(v)) return 0x7fc0;
++    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++}
++
++const FitqReader = struct {
++    file: *const core.fitq.File,
++    consumed: usize = 0,
++
++    fn expectRecord(r: *FitqReader, name: []const u8) !*const core.fitq.Record {
++        var buf: [112]u8 = undefined;
++        const full = try std.fmt.bufPrint(&buf, "{s}{s}", .{ hf_prefix, name });
++        const rec = r.file.record(full) orelse {
++            std.log.err("fitq vision: missing tensor {s}", .{full});
++            return error.MissingTensor;
++        };
++        r.consumed += 1;
++        return rec;
++    }
++
++    fn shapeMatches(rec: *const core.fitq.Record, shape: []const usize) bool {
++        if (rec.rank != shape.len) return false;
++        for (shape, 0..) |d, i| if (rec.shape[i] != d) return false;
++        return true;
++    }
++
++    fn exactBf16(r: *FitqReader, sink: anytype, name: []const u8, shape: []const usize) !u64 {
++        const rec = try r.expectRecord(name);
++        if (rec.kind != .exact or rec.dtype != .bf16 or !shapeMatches(rec, shape)) {
++            std.log.err("{s}{s}: expected exact BF16 {any}, got {t}", .{ hf_prefix, name, shape, rec.kind });
++            return error.UnexpectedTensor;
++        }
++        var want_bytes: usize = 2;
++        for (shape) |d| want_bytes = std.math.mul(usize, want_bytes, d) catch return error.UnexpectedTensor;
++        if (rec.parts.data.len != want_bytes) {
++            std.log.err("{s}{s}: exact BF16 byte length {d} != {d}", .{ hf_prefix, name, rec.parts.data.len, want_bytes });
++            return error.UnexpectedTensor;
++        }
++        return sink.put(rec.parts.data);
++    }
++
++    fn matrixOrTable(r: *FitqReader, gpa: std.mem.Allocator, sink: anytype, name: []const u8, shape: [2]usize) !u64 {
++        const rec = try r.expectRecord(name);
++        const n = shape[0];
++        const k = shape[1];
++        if (!shapeMatches(rec, &shape)) {
++            std.log.err("{s}{s}: shape mismatch, expected {any}", .{ hf_prefix, name, shape });
++            return error.UnexpectedTensor;
++        }
++        switch (rec.kind) {
++            .exact => {
++                if (rec.dtype != .bf16 or rec.parts.data.len != n * k * 2) {
++                    std.log.err("{s}{s}: expected exact BF16 {any}", .{ hf_prefix, name, shape });
++                    return error.UnexpectedTensor;
++                }
++                return sink.put(rec.parts.data);
++            },
++            .int8row, .plain8 => {
++                if (rec.kind == .plain8 and (rec.rot_in > 1 or rec.rot_out > 1 or rec.sign_in != null)) {
++                    std.log.err("{s}{s}: rotated plain8 vision tensor is unsupported", .{ hf_prefix, name });
++                    return error.UnexpectedTensor;
++                }
++                const scales = if (rec.kind == .int8row) rec.parts.scale else rec.parts.s_row;
++                const u8_bytes = rec.parts.u8;
++                if (scales.len != n * 2 or u8_bytes.len != n * k) {
++                    std.log.err("{s}{s}: bad int8row part sizes", .{ hf_prefix, name });
++                    return error.UnexpectedTensor;
++                }
++                const out = try gpa.alloc(u16, n * k);
++                defer gpa.free(out);
++                for (0..n) |row| {
++                    const s = core.fitq.codes.f16ToF32(std.mem.readInt(u16, scales[2 * row ..][0..2], .little));
++                    if (!std.math.isFinite(s)) {
++                        std.log.err("{s}{s}: non-finite row scale at row {d}", .{ hf_prefix, name, row });
++                        return error.UnexpectedTensor;
++                    }
++                    const src = u8_bytes[row * k ..][0..k];
++                    const dst = out[row * k ..][0..k];
++                    for (dst, src) |*o, x| o.* = bf16(s * (@as(f32, @floatFromInt(x)) - 128.0));
++                }
++                return sink.put(std.mem.sliceAsBytes(out));
++            },
++            else => {
++                std.log.err("{s}{s}: unsupported FITQ vision kind {t}", .{ hf_prefix, name, rec.kind });
++                return error.UnexpectedTensor;
++            },
++        }
++    }
++
++    fn copy(r: *FitqReader, gpa: std.mem.Allocator, c: anytype, sink: anytype) !void {
++        const hidden = c.hidden;
++        const intermediate = c.intermediate;
++        const merged = c.merged();
++        sink.patch_w = try r.exactBf16(sink, "patch_embed.proj.weight", &.{ hidden, channels, temporal, patch, patch });
++        sink.patch_b = try r.exactBf16(sink, "patch_embed.proj.bias", &.{hidden});
++        sink.pos = try r.matrixOrTable(gpa, sink, "pos_embed.weight", .{ grid_side * grid_side, hidden });
++        for (sink.blocks[0..c.depth], 0..) |*b, i| {
++            const shapes = .{
++                .{ "norm1_w", "norm1.weight", .{hidden} },                        .{ "norm1_b", "norm1.bias", .{hidden} },
++                .{ "qkv_w", "attn.qkv.weight", .{ 3 * hidden, hidden } },         .{ "qkv_b", "attn.qkv.bias", .{3 * hidden} },
++                .{ "proj_w", "attn.proj.weight", .{ hidden, hidden } },           .{ "proj_b", "attn.proj.bias", .{hidden} },
++                .{ "norm2_w", "norm2.weight", .{hidden} },                        .{ "norm2_b", "norm2.bias", .{hidden} },
++                .{ "fc1_w", "mlp.linear_fc1.weight", .{ intermediate, hidden } }, .{ "fc1_b", "mlp.linear_fc1.bias", .{intermediate} },
++                .{ "fc2_w", "mlp.linear_fc2.weight", .{ hidden, intermediate } }, .{ "fc2_b", "mlp.linear_fc2.bias", .{hidden} },
++            };
++            inline for (shapes) |sh| {
++                var nb: [96]u8 = undefined;
++                const shape: [sh[2].len]usize = sh[2];
++                const at = try std.fmt.bufPrint(&nb, "blocks.{d}.{s}", .{ i, sh[1] });
++                @field(b, sh[0]) = if (shape.len == 2) try r.matrixOrTable(gpa, sink, at, shape) else try r.exactBf16(sink, at, &shape);
++            }
++        }
++        sink.merger_norm_w = try r.exactBf16(sink, "merger.norm.weight", &.{hidden});
++        sink.merger_norm_b = try r.exactBf16(sink, "merger.norm.bias", &.{hidden});
++        sink.fc1_w = try r.matrixOrTable(gpa, sink, "merger.linear_fc1.weight", .{ merged, merged });
++        sink.fc1_b = try r.exactBf16(sink, "merger.linear_fc1.bias", &.{merged});
++        sink.fc2_w = try r.matrixOrTable(gpa, sink, "merger.linear_fc2.weight", .{ c.out_hidden, merged });
++        sink.fc2_b = try r.exactBf16(sink, "merger.linear_fc2.bias", &.{c.out_hidden});
++
++        var total_visual: usize = 0;
++        for (r.file.index.records) |rec| {
++            if (std.mem.startsWith(u8, rec.name, hf_prefix)) total_visual += 1;
++        }
++        if (total_visual != r.consumed) {
++            std.log.err("fitq vision: {d} visual tensors present, {d} consumed", .{ total_visual, r.consumed });
++            return error.UnusedVisionTensors;
++        }
++    }
++};
++
+ const Reader = struct {
+     ck: core.Checkpoint,
+     prefix: []const u8,
+diff --git a/zig/src/vision/qwen_cuda_weights_logs.zig b/zig/src/vision/qwen_cuda_weights_logs.zig
+index c52155e76..32776a066 100644
+--- a/zig/src/vision/qwen_cuda_weights_logs.zig
++++ b/zig/src/vision/qwen_cuda_weights_logs.zig
+@@ -9,7 +9,9 @@ pub fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), compti
+         const known = scope == .default and (std.mem.eql(u8, format, "checkpoint has no tensor {s}") or
+             std.mem.eql(u8, format, "{s}: {t} {any}, expected {t} {any}") or
+             std.mem.eql(u8, format, "unused checkpoint tensor {s}") or
+-            std.mem.eql(u8, format, "{s}: not a ModelOpt {t} vision linear of the tower's shape"));
++            std.mem.eql(u8, format, "{s}: not a ModelOpt {t} vision linear of the tower's shape") or
++            std.mem.eql(u8, format, "{s}{s}: non-finite row scale at row {d}") or
++            std.mem.eql(u8, format, "fitq vision: {d} visual tensors present, {d} consumed"));
+         if (!known) unexpected += 1;
+     }
+     std.debug.print(format ++ "\n", args);
+diff --git a/zig/src/vision/qwen_cuda_weights_test.zig b/zig/src/vision/qwen_cuda_weights_test.zig
+index 9952e61fd..93c0f308d 100644
+--- a/zig/src/vision/qwen_cuda_weights_test.zig
++++ b/zig/src/vision/qwen_cuda_weights_test.zig
+@@ -131,3 +131,139 @@ test "Qwen tower weights: allocation failures balance the fallback reader and tr
+         }
+     }
+ }
++
++test "Qwen tower weights: FITQ loader decodes int8row pos_embed and linears and refuses unused or non-finite scales" {
++    const core = @import("core");
++    const a = std.testing.allocator;
++    const c = fixture.config;
++    const hidden = c.hidden;
++    const intermediate = c.intermediate;
++    const merged = c.merged();
++    const out_hidden = c.out_hidden;
++    const total_recs = fixture.tensors.len;
++
++    // Build synthetic FITQ records in memory: exact BF16 for biases/norms/patch_embed, int8row for pos_embed & 2D linears.
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const ma = arena.allocator();
++
++    var recs = try ma.alloc(core.fitq.Record, total_recs);
++    var expected_bf16 = try ma.alloc([]u16, total_recs);
++    for (fixture.tensors, 0..) |spec, id| {
++        const full = try std.fmt.allocPrint(ma, "model.visual.{s}", .{spec.suffix});
++        const numel = fixture.count(spec.shape);
++        var shape: [core.safetensors.max_rank]usize = @splat(1);
++        if (id == 0) {
++            const hf_patch = [_]usize{ hidden, weights.channels, weights.temporal, weights.patch, weights.patch };
++            @memcpy(shape[0..hf_patch.len], &hf_patch);
++        } else {
++            @memcpy(shape[0..spec.shape.len], spec.shape);
++        }
++        if (spec.shape.len == 2) {
++            const n = spec.shape[0];
++            const k = spec.shape[1];
++            const scales = try ma.alloc(u8, n * 2);
++            const u8s = try ma.alloc(u8, n * k);
++            const exp = try ma.alloc(u16, n * k);
++            for (0..n) |row| {
++                const sc: f16 = if (row % 2 == 0) 0.25 else 0.125;
++                std.mem.writeInt(u16, scales[2 * row ..][0..2], @bitCast(sc), .little);
++                const sf: f32 = @floatCast(sc);
++                for (0..k) |col| {
++                    const q: u8 = @intCast((id * 17 + row * 7 + col * 3) % 251 + 2);
++                    u8s[row * k + col] = q;
++                    const v = sf * (@as(f32, @floatFromInt(q)) - 128.0);
++                    const b: u32 = @bitCast(v);
++                    exp[row * k + col] = @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++                }
++            }
++            expected_bf16[id] = exp;
++            recs[id] = .{
++                .name = full,
++                .kind = .int8row,
++                .role = "vision",
++                .layer = -1,
++                .shape = shape,
++                .rank = @intCast(spec.shape.len),
++                .parts = .{ .scale = scales, .u8 = u8s },
++            };
++        } else {
++            const raw = try ma.alloc(u8, numel * 2);
++            const exp = try ma.alloc(u16, numel);
++            for (0..numel) |i| {
++                const v = fixture.value(id, i);
++                exp[i] = v;
++                std.mem.writeInt(u16, raw[2 * i ..][0..2], v, .little);
++            }
++            expected_bf16[id] = exp;
++            recs[id] = .{
++                .name = full,
++                .kind = .exact,
++                .dtype = .bf16,
++                .role = "vision",
++                .layer = -1,
++                .shape = shape,
++                .rank = @intCast(spec.shape.len),
++                .parts = .{ .data = raw },
++            };
++        }
++    }
++    std.mem.sort(core.fitq.Record, recs, {}, struct {
++        fn less(_: void, x: core.fitq.Record, y: core.fitq.Record) bool {
++            return std.mem.order(u8, x.name, y.name) == .lt;
++        }
++    }.less);
++
++    var fake_file: core.fitq.File = undefined;
++    fake_file.index = .{ .records = recs };
++    var sink: fixture.Sink = .{ .a = a };
++    defer sink.deinit();
++    try weights.loadFitq(a, &fake_file, c, &sink);
++    try std.testing.expectEqual(total_recs, sink.copies.items.len);
++    for (expected_bf16, sink.copies.items) |exp, got| {
++        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(exp), got);
++    }
++
++    // Planted control 1: non-finite scale in int8row pos_embed.weight must fail closed.
++    var pos_rec_idx: usize = 0;
++    for (recs, 0..) |rec, idx| {
++        if (std.mem.eql(u8, rec.name, "model.visual.pos_embed.weight")) {
++            pos_rec_idx = idx;
++            break;
++        }
++    }
++    const orig_scale = recs[pos_rec_idx].parts.scale;
++    const bad_scale = try ma.dupe(u8, orig_scale);
++    std.mem.writeInt(u16, bad_scale[0..2], 0x7c00, .little); // +inf f16
++    recs[pos_rec_idx].parts.scale = bad_scale;
++    var bad_sink: fixture.Sink = .{ .a = a };
++    defer bad_sink.deinit();
++    try std.testing.expectError(error.UnexpectedTensor, weights.loadFitq(a, &fake_file, c, &bad_sink));
++    try diagnostics.expect(1);
++    recs[pos_rec_idx].parts.scale = orig_scale;
++
++    // Planted control 2: unused model.visual.* tensor must fail closed.
++    var extra_recs = try ma.alloc(core.fitq.Record, total_recs + 1);
++    @memcpy(extra_recs[0..total_recs], recs);
++    extra_recs[total_recs] = .{
++        .name = "model.visual.zzz_unused.bias",
++        .kind = .exact,
++        .dtype = .bf16,
++        .role = "vision",
++        .layer = -1,
++        .shape = .{ hidden, 1, 1, 1, 1 },
++        .rank = 1,
++        .parts = .{ .data = &.{ 0, 0 } },
++    };
++    std.mem.sort(core.fitq.Record, extra_recs, {}, struct {
++        fn less(_: void, x: core.fitq.Record, y: core.fitq.Record) bool {
++            return std.mem.order(u8, x.name, y.name) == .lt;
++        }
++    }.less);
++    fake_file.index = .{ .records = extra_recs };
++    var unused_sink: fixture.Sink = .{ .a = a };
++    defer unused_sink.deinit();
++    try std.testing.expectError(error.UnusedVisionTensors, weights.loadFitq(a, &fake_file, c, &unused_sink));
++    try diagnostics.expect(1);
++    _ = .{ intermediate, merged, out_hidden };
++}

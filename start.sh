@@ -13,11 +13,13 @@
 #   ./start.sh restart                                            # stop, then start again (new args validated before stopping)
 #   PARALLEL=4 CONTEXT=98304 ./start.sh restart                   # 4 x 96K multi-session, int8 KV, DFlash2
 #   DRAFTS=0 ./start.sh restart                                   # disable drafting (--no-drafts)
+#   VISION=0 ./start.sh restart                                   # text-only (saves ~1.52 GiB VRAM)
 #   DRY_RUN=1 ./start.sh                                          # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, KV_DTYPE (int8|bf16), THINKING, REASONING_EFFORT,
-#            DRAFTS, TEMPERATURE, TOP_P, TOP_K, PROMPT_CACHE_GIB, SERVED_NAME, HOST, PORT
+#            DRAFTS, VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
+#            TEMPERATURE, TOP_P, TOP_K, PROMPT_CACHE_GIB, SERVED_NAME, HOST, PORT
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, SM, ZIG_CPU, ZIG_VERSION, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1,
@@ -41,7 +43,7 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max|0(\.[0-9]+)?)$ ]] ||
   die "REASONING_EFFORT is minimal, low, medium, high, xhigh, max or a number in [0, 0.99], not $REASONING_EFFORT (use THINKING=0 to disable thinking)"
 [[ "$KV_DTYPE" =~ ^(bf16|int8)$ ]] || die "KV_DTYPE is bf16 or int8, not $KV_DTYPE"
@@ -52,6 +54,12 @@ SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKEN
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 [[ -z "$REASONING_EFFORT" ]] || SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
 if [[ "$DRAFTS" == 1 ]]; then SERVE_ARGS+=(--drafter "$DRAFTER_MOUNT"); else SERVE_ARGS+=(--no-drafts); fi
+if [[ "$VISION" == 1 ]]; then
+  SERVE_ARGS+=(--vision)
+  [[ "$VISION_URLS" == 1 ]] && SERVE_ARGS+=(--vision-urls)
+  [[ -z "$VISION_MAX_IMAGES" ]] || SERVE_ARGS+=(--vision-max-images "$VISION_MAX_IMAGES")
+  [[ -z "$VISION_IMAGE_TOKENS" ]] || SERVE_ARGS+=(--vision-image-tokens "$VISION_IMAGE_TOKENS")
+fi
 [[ "$KV_DTYPE" == bf16 ]] || SERVE_ARGS+=(--kv-cache "$KV_DTYPE")
 [[ -z "$PROMPT_CACHE_GIB" ]] || SERVE_ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB")
 USER_ARGS=("$@")
