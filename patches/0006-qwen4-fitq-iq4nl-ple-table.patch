@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nvmmonkey <nvmmonkey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:06:39 -0700
+Subject: [PATCH] qwen4 fitq: IQ4_NL PLE n-gram table rows (fork-local),
+ packedrow host lookup
+
+The PLE n-gram table is read row by row on the host, so its size decides
+whether it fits in the page cache. This adds a fork-local (not FITQ 1.0)
+table encoding: an `exact` U8 record [R, d/32*18] whose rows are llama.cpp
+block_iq4_nl blocks (fp16 scale + 16 nibble bytes per 32 values), decoded
+like dequantize_row_iq4_nl. Optional Hadamard/sign rotation: when the file
+holds `<...>ngram_embedding.rht_signs` (exact F32 [d]) the stored rows are
+IQ4_NL((x * s) @ H/sqrt(d)) and the lookup applies the inverse.
+
+Table 19.4 GiB (int8row) -> 10.7 GiB, PPL +0.08 %, mean KL 0.035.
+Files without such a record load exactly as before. Also adds host lookup
+of `packedrow` (SPEC 5.6, any FITQ code) tables and embeddings, which the
+row-table check shares. scripts/build_iq4nl_ple_table.py builds the table.
+---
+ zig/src/families/qwen4/device_weights.zig |   8 +-
+ zig/src/families/qwen4/fitq_pack.zig      | 101 +++++++++++++++++++++-
+ 2 files changed, 102 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 3652c3d2..b11637e2 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -163,14 +163,14 @@ pub fn Placed(comptime B: type) type {
+                 var kbuf: [320]u8 = undefined;
+                 if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                     const first = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
+-                    if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
++                    if (first.rank != 2 or first.shape[0] == 0 or fitq_pack.rowWidth(first) != out.len) return error.Qwen4MoeTableShardShape;
+                     const shard_id = id / first.shape[0];
+                     if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                     const part = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_{d}.weight", .{ name, shard_id })) orelse return error.Qwen4MoeTableShardShape;
+                     return fitq_pack.decodeInt8Row(part, id % first.shape[0], out);
+                 }
+                 const rec = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+-                if (rec.kind == .int8row) return fitq_pack.decodeInt8Row(rec, id, out);
++                if (fitq_pack.isRowTable(rec)) return fitq_pack.decodeInt8Row(rec, id, out);
+                 const w = try fitq_pack.exactTensor(rec);
+                 if (w.dtype != .bf16 or w.rank != 2 or id >= w.shape[0] or w.shape[1] != out.len) return error.Qwen4LookupShape;
+                 for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * out.len + i) ..][0..2], .little);
+@@ -249,7 +249,7 @@ pub fn Placed(comptime B: type) type {
+             if (self.reader.fitq != null) {
+                 var kbuf: [320]u8 = undefined;
+                 const rec = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.weight", .{name})) orelse return error.TensorNotFound;
+-                if (rec.kind == .int8row) {
++                if (fitq_pack.isRowTable(rec)) {
+                     for (ids, 0..) |id, r| try fitq_pack.decodeInt8Row(rec, id, out[r * width ..][0..width]);
+                     return;
+                 }
+@@ -271,7 +271,7 @@ pub fn Placed(comptime B: type) type {
+             if (self.reader.fitq != null and self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                 var kbuf: [320]u8 = undefined;
+                 const first = self.reader.fitqRecord(try std.fmt.bufPrint(&kbuf, "{s}.shard_0.weight", .{name})) orelse return error.Qwen4MoeTableShardShape;
+-                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != width) return error.Qwen4MoeTableShardShape;
++                if (first.rank != 2 or first.shape[0] == 0 or fitq_pack.rowWidth(first) != width) return error.Qwen4MoeTableShardShape;
+                 const shard_rows = first.shape[0];
+                 var cache: [256]?*const @import("core").fitq.Record = @splat(null);
+                 cache[0] = first;
+diff --git a/zig/src/families/qwen4/fitq_pack.zig b/zig/src/families/qwen4/fitq_pack.zig
+index f82eaf99..e6ab264b 100644
+--- a/zig/src/families/qwen4/fitq_pack.zig
++++ b/zig/src/families/qwen4/fitq_pack.zig
+@@ -59,8 +59,94 @@ pub fn repackedBytes(code_idx: u8, n: usize, k: usize) !usize {
+     return std.math.mul(usize, try std.math.mul(usize, nb, kt), try std.math.mul(usize, words, 128));
+ }
+ 
+-/// Decodes one row of an `int8row` FITQ record into BF16 (SPEC §5.3: bf16(fl32(scale[row]) * fl32(u8 - 128))).
++/// True for the lookup-table kinds a host row read decodes: `int8row` (SPEC §5.3) and `packedrow` (SPEC §5.6).
++pub fn isRowTable(r: *const fitq.Record) bool {
++    return r.kind == .int8row or r.kind == .packedrow or isIq4nl(r);
++}
++
++/// Decodes one row of a `packedrow` FITQ record into BF16 (SPEC §5.6 + §6.7: the row's pieces decoded as rings,
++/// value = fl32(fl32(q - centre) * unit) * fl32(scale[row])); d <= 4096.
++pub fn decodePackedRow(r: *const fitq.Record, row: usize, out: []u16) !void {
++    if (r.kind != .packedrow or r.rank != 2) return error.Qwen4LookupShape;
++    const width = r.shape[1];
++    if (row >= r.shape[0] or width != out.len or width > 4096 or width % 32 != 0) return error.Qwen4LookupShape;
++    const code = r.code orelse return error.UnsupportedFitqCode;
++    const rb = 4 * fitq.codes.rowWords(code, width);
++    const s_off = try std.math.mul(usize, row, 2);
++    const r_off = try std.math.mul(usize, row, rb);
++    if (s_off + 2 > r.parts.scale.len or r_off + rb > r.parts.streams.len) return error.Qwen4LookupShape;
++    const s_f32 = fitq.codes.f16ToF32(std.mem.readInt(u16, r.parts.scale[s_off..][0..2], .little));
++    if (!std.math.isFinite(s_f32)) return error.Qwen4ScaleStorage;
++    var q: [4096]u8 = undefined;
++    fitq.codes.decodeTableRow(code, r.parts.streams[r_off..][0..rb], q[0..width]);
++    const spec = code.spec();
++    for (out, q[0..width]) |*dst, x| dst.* = quant.convert.bf16(fitq.codes.weight(spec, x, r.unit, s_f32));
++}
++
++/// llama.cpp kvalues_iq4nl.
++pub const iq4nl_values = [16]f32{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
++
++/// Fork-local (not FITQ 1.0) IQ4_NL table rows: an `exact` U8 record [R, d/32*18], each row d/32 llama.cpp block_iq4_nl
++/// (fp16 d, 16 bytes: value j < 16 = d*kv[qs[j] & 15], j >= 16 = d*kv[qs[j-16] >> 4], as dequantize_row_iq4_nl).
++pub fn isIq4nl(r: *const fitq.Record) bool {
++    return r.kind == .exact and r.dtype != null and r.dtype.? == .u8 and r.rank == 2 and r.shape[1] > 0 and r.shape[1] % 18 == 0;
++}
++
++/// Values per row of a lookup-table record (IQ4_NL: 32 per 18-byte block).
++pub fn rowWidth(r: *const fitq.Record) usize {
++    return if (isIq4nl(r)) r.shape[1] / 18 * 32 else r.shape[1];
++}
++
++/// `<...>ngram_embedding.rht_signs` (exact F32 [d]) when the file holds rotated IQ4_NL rows: stored rows were
++/// IQ4_NL((x * s) @ Hn), Hn = H_d / sqrt(d); a looked-up row is decoded as (dequant @ Hn) * s. Set by `admit`.
++pub var ple_signs: ?[]const u8 = null;
++
++pub fn decodeIq4nlRow(r: *const fitq.Record, row: usize, out: []u16, signs: ?[]const u8) !void {
++    const width = out.len;
++    if (width == 0 or width % 32 != 0 or width > 4096 or r.shape[1] != width / 32 * 18 or row >= r.shape[0]) return error.Qwen4LookupShape;
++    const rb = r.shape[1];
++    const data = r.parts.data;
++    const r_off = try std.math.mul(usize, row, rb);
++    if (r_off + rb > data.len) return error.Qwen4LookupShape;
++    const src = data[r_off..][0..rb];
++    var f: [4096]f32 = undefined;
++    for (0..width / 32) |b| {
++        const blk = src[b * 18 ..][0..18];
++        const d = fitq.codes.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
++        for (0..16) |j| {
++            const q = blk[2 + j];
++            f[b * 32 + j] = d * iq4nl_values[q & 15];
++            f[b * 32 + j + 16] = d * iq4nl_values[q >> 4];
++        }
++    }
++    if (signs) |sb| {
++        if (width & (width - 1) != 0 or sb.len != 4 * width) return error.Qwen4LookupShape;
++        var h: usize = 1;
++        while (h < width) : (h *= 2) {
++            var i: usize = 0;
++            while (i < width) : (i += 2 * h) {
++                for (i..i + h) |j| {
++                    const a = f[j];
++                    const c = f[j + h];
++                    f[j] = a + c;
++                    f[j + h] = a - c;
++                }
++            }
++        }
++        const inv: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(width))));
++        for (f[0..width], 0..) |*v, i| {
++            const sv: f32 = @bitCast(std.mem.readInt(u32, sb[4 * i ..][0..4], .little));
++            v.* = v.* * inv * sv;
++        }
++    }
++    for (out, f[0..width]) |*dst, v| dst.* = quant.convert.bf16(v);
++}
++
++/// Decodes one row of an `int8row` FITQ record into BF16 (SPEC §5.3: bf16(fl32(scale[row]) * fl32(u8 - 128)));
++/// a `packedrow` record goes to `decodePackedRow`, a fork-local IQ4_NL record to `decodeIq4nlRow`.
+ pub fn decodeInt8Row(r: *const fitq.Record, row: usize, out: []u16) !void {
++    if (r.kind == .packedrow) return decodePackedRow(r, row, out);
++    if (isIq4nl(r)) return decodeIq4nlRow(r, row, out, ple_signs);
+     if (r.kind != .int8row or r.rank != 2) return error.Qwen4LookupShape;
+     const rows = r.shape[0];
+     const width = r.shape[1];
+@@ -129,6 +215,12 @@ pub fn admit(c: *const cfg.Config, ns: schema.Namespace, file: *const fitq.File,
+     if (file.partial != null) return p.reject("meta.partial");
+     var sink: AdmitSink = .{ .file = file, .p = p, .stats = .{ .packed_ple = .int8row, .shared_expert = .safetensors } };
+     try schema.walkLayout(c, ns, .int8row, .safetensors, &sink, p);
++    ple_signs = null;
++    for (file.records()) |*rec| if (std.mem.endsWith(u8, rec.name, "ngram_embedding.rht_signs")) {
++        if (rec.kind != .exact or rec.dtype == null or rec.dtype.? != .f32 or rec.parts.data.len == 0) return p.reject(rec.name);
++        ple_signs = rec.parts.data;
++    };
++    if (ple_signs != null) std.log.info("qwen4 fitq: IQ4_NL PLE rows are Hadamard-rotated ({d} signs); host lookup applies the inverse", .{ple_signs.?.len / 4});
+     if (c.experts > 0) {
+         try moe.geometry(c);
+         const pre = ns.prefix();
+@@ -185,8 +277,10 @@ const AdmitSink = struct {
+             },
+             .int8row_table => {
+                 const r = s.file.record(name) orelse return s.p.reject(name);
+-                if (r.kind != .int8row or !matrixShapeMatches(r, w.shape.dims[0], w.shape.dims[1]))
++                const iq4_ok = isIq4nl(r) and w.shape.dims[1] % 32 == 0 and r.shape[0] == w.shape.dims[0] and r.shape[1] == w.shape.dims[1] / 32 * 18;
++                if (!iq4_ok and (!isRowTable(r) or !matrixShapeMatches(r, w.shape.dims[0], w.shape.dims[1])))
+                     return s.p.reject(name);
++                if (r.kind == .packedrow and (r.code == null or r.shape[1] > 4096)) return s.p.reject(name);
+                 s.stats.tensors += 1;
+             },
+             .norm, .conv, .scalar_vector => {
+@@ -200,7 +294,8 @@ const AdmitSink = struct {
+                 const r = s.file.record(key) orelse return s.p.reject(key);
+                 const n = w.shape.dims[0];
+                 const k = w.shape.dims[1];
+-                const ok = (r.kind == .int8row and matrixShapeMatches(r, n, k)) or exactMatches(r, .bf16, &.{ n, k });
++                const ok = (r.kind == .int8row and matrixShapeMatches(r, n, k)) or exactMatches(r, .bf16, &.{ n, k }) or
++                    (r.kind == .packedrow and r.code != null and k <= 4096 and matrixShapeMatches(r, n, k));
+                 if (!ok) return s.p.reject(key);
+                 s.stats.tensors += 1;
+                 s.stats.matrices += 1;

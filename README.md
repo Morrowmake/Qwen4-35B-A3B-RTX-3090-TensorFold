@@ -28,7 +28,7 @@ cd Qwen4-35B-A3B-RTX-3090-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, and `0003-qwen4-cuda-vision.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm86` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, `0003-qwen4-cuda-vision.patch`, and the memory/context patches `0004`–`0006`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, `1.35 GiB` auto GPU prompt cache, DFlash2, CUDA vision enabled), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
@@ -143,6 +143,38 @@ Interleaved `A1 -> B1 -> A2 -> B2` verification on a stock `350 W` `1× RTX 3090
 
 ---
 
+## Memory & Context Patches (`0004`–`0006`, for `~30 GB` RAM hosts)
+
+Three patches on top of `0001`–`0003` that let the recipe run on a `24 GB` RTX 3090 in a box with only `~30 GB` of RAM, and give more context at the same VRAM. `0004` and `0005` change nothing for the published checkpoint except memory use; `0006` only acts on a file that carries an IQ4_NL table (see below). Background and measurements: [issue #2](https://github.com/Morrowmake/Qwen4-35B-A3B-RTX-3090-TensorFold/issues/2).
+
+| Patch | What it does | Measured (RTX 3090 `24 GB`, `30 GB` RAM host, `--kv-cache int8`, DFlash2) |
+|---|---|---|
+| [`0004-fitq-page-release.patch`](patches/0004-fitq-page-release.patch) | After the load-time hash and the device upload, the host pages of every GPU-resident FITQ record are released; only the host-read PLE table and embedding stay mapped (`MADV_RANDOM`). The integrity hash reads with `pread` + explicit readahead instead of faulting the mapping. | RSS after load **`34.2 GB → 0.5–0.8 GB`**; the page cache holds table + embedding instead of the whole file. Cold start with only `26` / `24 GiB` RAM free: unpatched OOMs at `26`, patched starts at both (3/3). No speed change when RAM is plentiful. |
+| [`0005-qwen4-int8-kv-ikc-ring.patch`](patches/0005-qwen4-int8-kv-ikc-ring.patch) | With `--kv-cache int8`, the raw BF16 indexer key cache is an `8192`-row ring (`pos & 8191`) instead of a full-context buffer: pooling only reads the blocks the current call completes. Ring-aware pool kernels for the text and the `0003` M-RoPE (vision) paths; snapshots save `min(pos, 8192)` rows; prompt-cache tag `qwen4-i8kv-ikr8192-v1`. BF16 KV unchanged. | **`+25 %` context at the same VRAM**: `1 × 524,288 → 1 × 655,360`, `2 × 262,144 → 2 × 327,680`. Outputs identical to the build without the ring (29 prefixes up to 30K tokens + `T=0` code); NIAH `131K` 5/5, `122K` long edit exact. |
+| [`0006-qwen4-fitq-iq4nl-ple-table.patch`](patches/0006-qwen4-fitq-iq4nl-ple-table.patch) | Fork-local (not FITQ 1.0) PLE n-gram table encoding: `exact` U8 `[R, d/32·18]` records holding llama.cpp `block_iq4_nl` rows, optionally Hadamard/sign-rotated (`<…>ngram_embedding.rht_signs`, inverse applied at lookup). Also host lookup of `packedrow` (SPEC §5.6) tables. Files without such records load exactly as before. | Table **`19.4 → 10.7 GiB`**; PPL `5.9332 → 5.9378` (**`+0.08 %`**), mean KL **`0.035`**, top-1 `94.4 %` vs the int8 table (rotated variant). With `26 GiB` RAM free it runs at full speed (int8 table: `~60 %` in the same session). |
+
+**Environment variables** (all optional; pass through `start.sh` like other `TF_FITQ_*` variables):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `TF_FITQ_RELEASE` | on | `0` keeps every page of the file mapped (pre-`0004` behaviour) |
+| `TF_FITQ_HASH_READ` | `pread` | `mmap` hashes through the mapping as before |
+| `TF_FITQ_HASH_DROP` | off | `gpu`: drop uploaded records' pages already while hashing |
+| `TF_FITQ_PREFETCH` | off | `1`: after load, prefetch table + embedding into the page cache with `pread` when `MemAvailable` allows (recommended with the IQ4_NL table; leave off when the table does not fit in RAM) |
+
+The IKC ring needs no flag: it is always on with `--kv-cache int8`. With it, `PARALLEL=2 CONTEXT=327680` (or `CONTEXT=655360` for one stream) fits the same VRAM as `2 × 262,144` before.
+
+**Building an IQ4_NL table file.** [`scripts/build_iq4nl_ple_table.py`](scripts/build_iq4nl_ple_table.py) re-quantizes the PLE n-gram table from the BF16 source checkpoint (its `*.safetensors` holding the `ngram_embedding.shard_N` tensors) with llama.cpp's own `ggml_quantize_chunk(IQ4_NL)` and writes a new `.fitq` in which only the table records change (container hashes and signature rebuilt):
+
+```bash
+python3 scripts/build_iq4nl_ple_table.py --src /path/to/model.fitq --bf16 /path/to/bf16-checkpoint/ \
+  --out /path/to/model-iq4nl.fitq --ggml-lib /path/to/llama.cpp/build/bin   # needs numpy + libggml-base.so
+```
+
+`--rotation signs` (default, the variant measured above), `hadamard`, or `none` (plain IQ4_NL: `+0.50 %` PPL, KL `0.041`). To serve it, set `MODEL_DIR` / `MODEL_FILE` to the new file and `MODEL_SHA256` to its SHA-256 (the pinned hash is for the published checkpoint); with the `10.7 GiB` table a host with `~26 GiB` free RAM is enough (`HOST_MEM_FLOOR_GIB=24`, `TF_FITQ_PREFETCH=1`).
+
+---
+
 ## Configuration & Environment Overrides
 
 All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overridden via environment variables or a local `.env` file:
@@ -175,6 +207,6 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 ## Layout & Licence
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
-- [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), and [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh), [`build_iq4nl_ple_table.py`](scripts/build_iq4nl_ple_table.py)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch), and [`0004`](patches/0004-fitq-page-release.patch)–[`0006`](patches/0006-qwen4-fitq-iq4nl-ple-table.patch) (memory/context) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
