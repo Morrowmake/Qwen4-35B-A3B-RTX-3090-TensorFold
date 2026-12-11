@@ -21,16 +21,16 @@ fi
 unset _line _key _value
 
 # Model checkpoint (mounted read-only at /models/qwen4).
-# ~20.5 GB of the 36.23 GB file is the 8-bit n-gram PLE table (streams from host RAM; 13.93 GiB text GPU weights).
+# ~20.5 GB of the 36.21 GB file is the 8-bit n-gram PLE table (streams from host RAM; 13.922 GiB text GPU weights).
 MODEL_REPO="${MODEL_REPO:-Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake}"
 HF_REVISION="${HF_REVISION:-main}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Qwen4-35B-A3B-FITQ-3.20bpw}"
 MODEL_LABEL="${MODEL_LABEL:-Qwen4-35B-A3B (FITQ 3.20 bpw)}"
 MODEL_FILE="${MODEL_FILE:-Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake.fitq}"
-MODEL_SHA256="${MODEL_SHA256:-84ea8ee6280a4d597410b1757fb799d3465cb81919218e0a8c8c84cb686146a6}"
+MODEL_SHA256="${MODEL_SHA256:-cfd786e8c5b392473972c3a672526ef655b164e72db4917b8d7cb0e4fcdeb55f}"
 MODEL_MOUNT=/models/qwen4
 MODEL_FETCH="${MODEL_FETCH:-1}"
-QUANT_LABEL="FITQ 3.20 bpw (36.23 GB disk / 13.93 GiB GPU)"
+QUANT_LABEL="FITQ 3.20 bpw (36.21 GB disk / 13.92 GiB GPU)"
 CKPT_GIB=37
 
 # Standalone DFlash2 drafter (mounted read-only at /models/draft).
@@ -110,7 +110,7 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 # 1 GiB VRAM reserve for headless cards; raise to 2-3 if the GPU drives a desktop.
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
-# 13.93 GiB text GPU weights + 0.49 GiB DFlash2 (8.00 bpw plain8) + ~0.6 GiB CUDA/runtime overhead (~15 GiB),
+# 13.922 GiB text GPU weights + 0.49 GiB DFlash2 (8.00 bpw plain8) + ~0.6 GiB CUDA/runtime overhead (~15 GiB),
 # plus +1.52 GiB (+1,552 MiB measured) for the Qwen4 ViT vision tower + scratch when VISION=1 (~17 GiB; fits < 24 GiB).
 # Qwen4-35B-A3B KV cache (10 full-attention layers, 2 KV heads, head_dim 256 + indexer + pooled):
 #   bf16 = 23,680 B/tok, int8 = 13,600 B/tok, plus ~64 MiB fixed GDN/conv/PLE state per stream.

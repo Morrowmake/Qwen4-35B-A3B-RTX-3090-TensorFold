@@ -11,7 +11,7 @@
   <img src=".github/sparkdash-qwen4-35b-a3b-3p20bpw-rtx3090.webp" alt="Qwen4-35B-A3B 3.20 bpw sparkDash Benchmark on 1× RTX 3090 (24 GB, 350 W stock)" width="100%" />
 </p>
 
-Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake)** (`36.23 GB` on disk; **`13.93 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake)** drafter (`522.6 MB`, `8.00 bpw` `plain8` unrotated) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
+Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake)** (`v1.0.2`, `36.215 GB` on disk; **`13.922 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake)** drafter (`522.6 MB`, `8.00 bpw` `plain8` unrotated) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
 
 > **Have a `64 GB` GPU (`CMP 170HX` / `A100`)?** See [`Morrowmake/Qwen4-35B-A3B-CMP-170HX-TensorFold`](https://github.com/Morrowmake/Qwen4-35B-A3B-CMP-170HX-TensorFold) (`5.00 bpw`, `44.19 GB` disk / `21.35 GiB` GPU weights).
 >
@@ -67,7 +67,7 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`24 GB` GPU)
 
-After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated), `1.52 GiB` (`1,552 MiB` measured) Qwen4 ViT vision tower + scratch (`VISION=1`, default; pass `VISION=0` for text-only to reclaim `~1.52 GiB` for extra prompt cache), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns leftover VRAM to the auto-sized GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+After `13.922 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`8.00 bpw` `plain8` unrotated), `1.52 GiB` (`1,552 MiB` measured) Qwen4 ViT vision tower + scratch (`VISION=1`, default; pass `VISION=0` for text-only to reclaim `~1.52 GiB` for extra prompt cache), runtime scratch, and the `1 GiB` VRAM reserve (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns leftover VRAM to the auto-sized GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Measured VRAM (`VISION=1`) | Auto GPU Prompt Cache (`VISION=1`) | Headroom Below `24 GiB` |
 |---|---|---|---:|---:|---:|
@@ -78,7 +78,9 @@ After `13.93 GiB` text GPU weights, the `0.49 GiB` standalone DFlash2 drafter (`
 
 ## Quality Evaluation (Published Checkpoint Fidelity)
 
-Measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (batch size 16):
+**`v1.0.2` upgrade (`fitq v1.0.2`, current `main`):** Re-quantized with `fitq v1.0.2`, cutting forward KL by **`-43.63%`** (`0.082501 → 0.046506`) across **`84 / 84`** held-out documents (`eval_v4`: `72×4K + 12×16K`), raising Top-1 agreement from `91.18% → 93.26%`, cutting high-confidence flips (`p ≥ 0.90`) from `424 → 178`, lowering `Δ PPL` from `+2.25% → +0.82%`, and reducing file size by **`-11.55 MB`** (`13.922 GiB` text GPU weights; prior weights preserved at Hugging Face tag `v1.0.1`).
+
+Earlier `v1.0.1` baseline measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (batch size 16):
 
 | Evaluation Set | Scored Tokens | Forward KL | BF16 Self-Noise | vs. BF16 Self-Noise | Top-1 | Top-5 | Confident Flips (`p ≥ 0.90`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
