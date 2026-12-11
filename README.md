@@ -176,5 +176,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), and [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), and [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`), [`0004-qwen4-oct-sparse-prefill-causal-mask.patch`](patches/0004-qwen4-oct-sparse-prefill-causal-mask.patch) (sparse oct prefill causal mask fix)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
