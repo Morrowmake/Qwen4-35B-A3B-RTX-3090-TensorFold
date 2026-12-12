@@ -1,0 +1,31 @@
+From 6f6ad70ec2b8cb97ab2dee7164f3be92792f9d9e Mon Sep 17 00:00:00 2001
+From: nvmmonkey <nvmmonkey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:36:14 -0700
+Subject: [PATCH] qwen4 int8 oct sparse prefill: keep the causal mask in sparse
+ mode
+
+qsa_union_oct adds each row's own partial tail block (end_t / 4). attn_chunks_i8_oct_body<SPARSE=true> masked keys only by the block's token mask, so a row with end_t % 4 != 0 attended keys end_t..4*block+3: up to 3 later rows of the same prefill call, or rows not written yet (zero keys) at a chunk end. Dense oct and decode/verify kernels were already causal. Fix: key < n_tok_t in both modes.
+---
+ zig/kernels/cuda/qwen4_kv8.cu | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/qwen4_kv8.cu b/zig/kernels/cuda/qwen4_kv8.cu
+index adfa1c44..7c4e1ee0 100644
+--- a/zig/kernels/cuda/qwen4_kv8.cu
++++ b/zig/kernels/cuda/qwen4_kv8.cu
+@@ -1233,8 +1233,10 @@ __device__ __forceinline__ void attn_chunks_i8_oct_body(
+                 const int k0 = wd * 32 + ni * 8 + 2 * t;
+                 const int k1 = k0 + 1;
+                 const int key0 = key_ids[cur][k0], key1 = key_ids[cur][k1];
+-                const bool ok0 = row_ok && key0 >= 0 && (SPARSE ? ((key_masks[cur][k0] & (1u << tok)) != 0) : (key0 < n_tok_t));
+-                const bool ok1 = row_ok && key1 >= 0 && (SPARSE ? ((key_masks[cur][k1] & (1u << tok)) != 0) : (key1 < n_tok_t));
++                // Causal in both modes: a sparse row's own partial tail block (qsa_union_oct adds block end_t/RATIO) holds keys
++                // >= end_t, i.e. later rows of this call (or rows not written yet); the block mask alone would let them in.
++                const bool ok0 = row_ok && key0 >= 0 && key0 < n_tok_t && (!SPARSE || (key_masks[cur][k0] & (1u << tok)) != 0);
++                const bool ok1 = row_ok && key1 >= 0 && key1 < n_tok_t && (!SPARSE || (key_masks[cur][k1] & (1u << tok)) != 0);
+                 const float v0 = ok0 ? __fmul_rn(s[ni][2 * h],     k_sc[cur][k0]) : -INFINITY;
+                 const float v1 = ok1 ? __fmul_rn(s[ni][2 * h + 1], k_sc[cur][k1]) : -INFINITY;
+                 s[ni][2 * h]     = v0;
+-- 
+2.53.0
+
