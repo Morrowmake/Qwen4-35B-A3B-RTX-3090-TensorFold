@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nvmmonkey <nvmmonkey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:06:39 -0700
+Subject: [PATCH] qwen4 int8 KV: indexer key cache as an 8192-row ring
+
+With --kv-cache int8 the raw BF16 indexer keys (IKC) are only read by the
+pooling step, which needs the blocks completed by the current call
+(rows <= 4096) plus at most ratio - 1 earlier keys. IKC now holds
+min(capacity, 8192) rows at pos & 8191 instead of the full context,
+freeing ~20% of int8 KV state (~640 MiB at 1x256K; fits 2x327K or 1x655K
+under 24 GiB in text-only mode).
+
+- Single-stream int8 pooling uses ring-aware kv8 kernels (qwen4_qsa_pool_i8,
+  qwen4_qsa_pool_i8_media for the 0003 M-RoPE vision path).
+- Shared prep / pool bodies (pos, lanes, lanes_delta, media) index IKC via
+  ikc_row(pos) = pos & (QWEN4_IKC_RING - 1).
+- Snapshots save min(at, index_rows) IKC rows; prompt-cache tag updated to
+  qwen4-i8kv-ikr8192-v1 so legacy snapshots are not mismatched.
+- Adds encodeInt8Batched ring bound guard and host layout test past 8192.
+- BF16 KV is unchanged.
+---
+diff --git a/zig/kernels/cuda/qwen4_kv8.cu b/zig/kernels/cuda/qwen4_kv8.cu
+index 7c4e1ee02..d56677af7 100644
+--- a/zig/kernels/cuda/qwen4_kv8.cu
++++ b/zig/kernels/cuda/qwen4_kv8.cu
+@@ -126,6 +126,15 @@ __device__ __forceinline__ T* lp6_at(const unsigned long long* LP6, int l, int s
+     return reinterpret_cast<T*>(LP6[6 * l + slot]);
+ }
+ 
++// Indexer key cache ring (int8-KV path): the raw BF16 indexer keys are read only by the pooling step, which needs the
++// tokens of the blocks completed by the current call (rows <= 4096) plus <= RATIO - 1 earlier ones. IKC holds
++// min(capacity, QWEN4_IKC_RING) rows at row pos & (RING - 1) (identity for capacity <= RING). Must match
++// state_layout.zig ikc_ring.
++#ifndef QWEN4_IKC_RING
++#define QWEN4_IKC_RING 8192
++#endif
++__device__ __forceinline__ long long ikc_row(long long pos) { return pos & (QWEN4_IKC_RING - 1); }
++
+ __device__ __forceinline__ void attn_prep_i8_body(
+         const __nv_bfloat16* __restrict__ P, int pos, int r, int head,
+         const float* __restrict__ QW, const float* __restrict__ KW,
+@@ -142,7 +151,7 @@ __device__ __forceinline__ void attn_prep_i8_body(
+     const int d = threadIdx.x;
+     const long long row = static_cast<long long>(r) * PW;
+     if (head >= NQ + NKV + NI) {
+-        const long long at = static_cast<long long>(pos) * IHD;
++        const long long at = ikc_row(pos) * IHD;
+         if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
+         return;
+     }
+@@ -213,8 +222,8 @@ __device__ __forceinline__ void qsa_pool_body(
+     const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
+     if (RATIO * b + RATIO > p0 + R) return;
+     const long long first = static_cast<long long>(RATIO) * b;
+-    float acc = bf(IKC[first * DI + d]);
+-    for (int k = 1; k < RATIO; ++k) acc = __fadd_rn(acc, bf(IKC[(first + k) * DI + d]));
++    float acc = bf(IKC[ikc_row(first) * DI + d]);
++    for (int k = 1; k < RATIO; ++k) acc = __fadd_rn(acc, bf(IKC[ikc_row(first + k) * DI + d]));
+     const float x = rbf(__fdiv_rn(acc, static_cast<float>(RATIO)));
+     xs[d] = x;
+     const float rinv = inv_rms(block_sum_serial(__fmul_rn(x, x), scratch), DI, eps);
+@@ -1517,6 +1526,24 @@ extern "C" __global__ void __launch_bounds__(128)
+     qsa_pool_body(IKC, POOLED, pos0, W, INV, eps, R, DI, HALF, RATIO);
+ }
+ 
++// Device-position pooling for the int8-KV single-stream path (replaces the Flash Next pool, which indexes IKC by
++// absolute position and so cannot read the ring).
++extern "C" __global__ void __launch_bounds__(128)
++    qwen4_qsa_pool_i8(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
++                      const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
++                      float eps, int R, int DI, int HALF, int RATIO) {
++    qsa_pool_body(IKC, POOLED, POS0[0], W, INV, eps, R, DI, HALF, RATIO);
++}
++
++// Same for the M-RoPE (media) prefill: replaces Flash Next's fn_qsa_pool_media on the int8-KV path.
++extern "C" __global__ void __launch_bounds__(128)
++    qwen4_qsa_pool_i8_media(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
++                            const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
++                            float eps, int R, int DI, int HALF, int RATIO,
++                            const int* __restrict__ rope3, int media_n, int delta) {
++    qsa_pool_body(IKC, POOLED, POS0[0], W, INV, eps, R, DI, HALF, RATIO, rope3, media_n, delta);
++}
++
+ extern "C" __global__ void __launch_bounds__(128)
+     qwen4_qsa_pool_media_pos(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+                              int pos0, const float* __restrict__ W, const float* __restrict__ INV,
+diff --git a/zig/src/families/qwen4/cuda_attention.zig b/zig/src/families/qwen4/cuda_attention.zig
+index 26ebc1300..0d32d1fd6 100644
+--- a/zig/src/families/qwen4/cuda_attention.zig
++++ b/zig/src/families/qwen4/cuda_attention.zig
+@@ -1,5 +1,6 @@
+ //! Geometry-aware launches reuse Flash Next's maintained QSA kernels and add high-occupancy int8 + batched lanes.
+ const std = @import("std");
++const ikc_ring = @import("state_layout.zig").ikc_ring;
+ const cfg = @import("config.zig");
+ const wo = @import("core").weight_only;
+ pub const max_rows: usize = 2048;
+@@ -139,6 +140,8 @@ pub fn Kernels(comptime cuda: type) type {
+         pool_media_pos: ?cuda.Function = null,
+         pool_lanes: ?cuda.Function = null,
+         pool_lanes_delta: ?cuda.Function = null,
++        pool_i8: ?cuda.Function = null,
++        pool_i8_media: ?cuda.Function = null,
+         scores_tc: ?cuda.Function = null,
+         scores_tc_pos: ?cuda.Function = null,
+         scores_tc_pos_16: ?cuda.Function = null,
+@@ -198,6 +201,7 @@ pub fn Kernels(comptime cuda: type) type {
+                 const prep_lanes = try k8.function("qwen4_attn_prep_i8_lanes");
+                 const pool_pos = try k8.function("qwen4_qsa_pool_pos");
+                 const pool_lanes = try k8.function("qwen4_qsa_pool_lanes");
++                const pool_i8 = try k8.function("qwen4_qsa_pool_i8");
+                 const scores_tc = try k8.function("qwen4_qsa_scores_tc");
+                 const scores_tc_pos = try k8.function("qwen4_qsa_scores_tc_pos");
+                 const scores_tc_pos_16 = k8.function("qwen4_qsa_scores_tc_pos_16") catch null;
+@@ -242,6 +246,8 @@ pub fn Kernels(comptime cuda: type) type {
+                 out.pool_media_pos = k8.function("qwen4_qsa_pool_media_pos") catch null;
+                 out.pool_lanes = pool_lanes;
+                 out.pool_lanes_delta = k8.function("qwen4_qsa_pool_lanes_delta") catch null;
++                out.pool_i8 = pool_i8;
++                out.pool_i8_media = k8.function("qwen4_qsa_pool_i8_media") catch null;
+                 out.scores_tc = scores_tc;
+                 out.scores_tc_pos = scores_tc_pos;
+                 out.scores_tc_pos_16 = scores_tc_pos_16;
+@@ -357,6 +363,9 @@ pub fn Kernels(comptime cuda: type) type {
+             var z = try sizes(g, p);
+             z.bytes[8] = try mul(&.{ p.capacity, g.kv, 256, 1 });
+             z.bytes[9] = try mul(&.{ p.capacity, g.kv, 256, 1 });
++            // int8 KV keeps the raw indexer keys in a ring (state_layout.ikc_ring); rows <= 4096 (sizes) + ratio fit it.
++            if (p.rows + g.ratio > ikc_ring) return error.Qwen4AttentionShape;
++            z.bytes[11] = try mul(&.{ @min(p.capacity, ikc_ring), g.index_dim, 2 });
+             const scale_need = try mul(&.{ p.capacity, g.kv, 4 });
+             var pointers: [23]u64 = undefined;
+             var ranges: [25]wo.Range = undefined;
+@@ -414,14 +423,17 @@ pub fn Kernels(comptime cuda: type) type {
+             ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
+             a.add(p.eps);
+             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
++            // int8 KV reads IKC as a ring (state_layout.ikc_ring), so pooling uses the kv8 module's ring-aware kernels
++            // instead of Flash Next's fn_qsa_pool / fn_qsa_pool_media (absolute positions).
+             if (p.media) |m| {
+-                const pool_m = k.pool_media orelse return error.Qwen4AttentionContext;
++                const pool_m = k.pool_i8_media orelse return error.Qwen4AttentionContext;
+                 a.add(m.rope);
+                 a.add(@as(c_int, @intCast(m.n)));
+                 a.add(@as(c_int, m.delta));
+                 try cuda.launch.launch(pool_m, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+             } else {
+-                try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
++                const pool_i8 = k.pool_i8 orelse return error.Qwen4AttentionContext;
++                try cuda.launch.launch(pool_i8, .{ .grid = .{ .x = @intCast(p.rows / g.ratio + 2), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+             }
+ 
+             const max_complete = (p.start + p.rows) / g.ratio;
+@@ -739,6 +751,7 @@ pub fn Kernels(comptime cuda: type) type {
+         ) !void {
+             if (s.d != k.attention.d) return error.Qwen4AttentionContext;
+             if (num_lanes == 0 or num_lanes > max_lanes or batch.total_rows == 0 or batch.total_rows > 4096) return error.Qwen4AttentionShape;
++            if (batch.max_rows + g.ratio > ikc_ring) return error.Qwen4AttentionShape;
+             const use_delta = ld_ptr != 0 and k.prep_i8_lanes_delta != null and k.pool_lanes_delta != null;
+             const prep_fn = if (use_delta) k.prep_i8_lanes_delta.? else (k.prep_i8_lanes orelse return error.Qwen4AttentionContext);
+             const pool_fn = if (use_delta) k.pool_lanes_delta.? else (k.pool_lanes orelse return error.Qwen4AttentionContext);
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index a3eb42957..1e7b3441c 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -33,7 +33,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             const lanes = try a.alloc(Lane, e.o.streams);
+             @memset(lanes, .{});
+             var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+-            h.update(if (e.o.kv_int8) "qwen4-i8kv-hf-v1\x00" else "qwen4-bf16-hf-v1\x00");
++            h.update(if (e.o.kv_int8) "qwen4-i8kv-ikr8192-v1\x00" else "qwen4-bf16-hf-v1\x00");
+             h.update(e.config_text);
+             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
+         }
+diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
+index 8169df986..dc5e096e0 100644
+--- a/zig/src/families/qwen4/snapshot.zig
++++ b/zig/src/families/qwen4/snapshot.zig
+@@ -77,7 +77,7 @@ pub fn Snapshot(comptime B: type) type {
+                     try s.piece(state, layer.key_scale.offset, sc, &cursor, save);
+                     try s.piece(state, layer.value_scale.offset, sc, &cursor, save);
+                 }
+-                try s.piece(state, layer.index.offset, s.at * s.c.index_dim * 2, &cursor, save);
++                try s.piece(state, layer.index.offset, @min(s.at, state.layout.index_rows) * s.c.index_dim * 2, &cursor, save);
+                 try s.piece(state, layer.pooled.offset, s.at / s.c.index_ratio * s.c.index_dim * 2, &cursor, save);
+             }
+             if (cursor != s.payload_bytes) return error.Qwen4SnapshotLayout;
+diff --git a/zig/src/families/qwen4/state_layout.zig b/zig/src/families/qwen4/state_layout.zig
+index dab9997a1..a05c77581 100644
+--- a/zig/src/families/qwen4/state_layout.zig
++++ b/zig/src/families/qwen4/state_layout.zig
+@@ -2,6 +2,9 @@
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ pub const KvFormat = enum { bf16, int8 };
++/// int8 KV: rows of the raw BF16 indexer key cache, a ring indexed pos & (ikc_ring - 1) (qwen4_kv8.cu QWEN4_IKC_RING).
++/// Pooling reads only the blocks a call completes (rows <= 4096 per call plus ratio - 1 earlier keys).
++pub const ikc_ring: usize = 8192;
+ pub const Range = struct { offset: usize = 0, bytes: usize = 0 };
+ pub const Layer = struct {
+     conv: Range = .{},
+@@ -43,12 +46,14 @@ pub const Layout = struct {
+     ple_sub: usize = 0,
+     ratio: usize,
+     kv_format: KvFormat = .bf16,
++    /// Rows of each layer's raw indexer key cache: capacity (bf16) or min(capacity, ikc_ring) (int8).
++    index_rows: usize = 0,
+     pub fn of(c: *const cfg.Config, capacity: usize) !Layout {
+         return ofFormat(c, capacity, .bf16);
+     }
+     pub fn ofFormat(c: *const cfg.Config, capacity: usize, kv_format: KvFormat) !Layout {
+         if (capacity == 0 or capacity > c.context) return error.Qwen4StateCapacity;
+-        var out: Layout = .{ .count = c.layers, .capacity = capacity, .ratio = c.index_ratio, .kv_format = kv_format };
++        var out: Layout = .{ .count = c.layers, .capacity = capacity, .ratio = c.index_ratio, .kv_format = kv_format, .index_rows = if (kv_format == .int8) @min(capacity, ikc_ring) else capacity };
+         const kv_elem: usize = switch (kv_format) {
+             .bf16 => 2,
+             .int8 => 1,
+@@ -71,7 +76,7 @@ pub const Layout = struct {
+                         layer.key_scale = try reserve(&out.kv_bytes, try product(&.{ capacity, c.kv_heads }), 4);
+                         layer.value_scale = try reserve(&out.kv_bytes, try product(&.{ capacity, c.kv_heads }), 4);
+                     }
+-                    layer.index = try reserve(&out.kv_bytes, try product(&.{ capacity, c.index_dim }), 2);
++                    layer.index = try reserve(&out.kv_bytes, try product(&.{ out.index_rows, c.index_dim }), 2);
+                     layer.pooled = try reserve(&out.kv_bytes, try product(&.{ @max(@as(usize, 1), capacity / c.index_ratio), c.index_dim }), 2);
+                 },
+             }
+@@ -105,7 +110,7 @@ pub const Layout = struct {
+             if (l.kv_format == .int8) {
+                 keys = try std.math.add(usize, keys, try product(&.{ at, c.kv_heads, 8 }));
+             }
+-            const raw = try product(&.{ at, c.index_dim, 2 });
++            const raw = try product(&.{ @min(at, l.index_rows), c.index_dim, 2 });
+             const pool = try product(&.{ at / l.ratio, c.index_dim, 2 });
+             bytes = try std.math.add(usize, bytes, try std.math.add(usize, keys, try std.math.add(usize, raw, pool)));
+         }
+diff --git a/zig/src/families/qwen4/state_layout_test.zig b/zig/src/families/qwen4/state_layout_test.zig
+index d0247e8cb..59f4172d8 100644
+--- a/zig/src/families/qwen4/state_layout_test.zig
++++ b/zig/src/families/qwen4/state_layout_test.zig
+@@ -83,3 +83,27 @@ test "Qwen4 state layout: int8 KV cache cuts KV bytes cleanly with scales and no
+     }
+     try std.testing.expect(max_err <= scale * 0.51);
+ }
++
++test "Qwen4 state layout: int8 KV caps IKC to ikc_ring rows past 8192" {
++    var p: cfg.Problem = .{};
++    var c = try cfg.parse(std.testing.allocator, @embedFile("fixtures/tiny-dense.json"), &p);
++    defer c.deinit();
++    c.context = 16384;
++    const bf = try layout.Layout.ofFormat(&c, 16384, .bf16);
++    const i8l = try layout.Layout.ofFormat(&c, 16384, .int8);
++    try std.testing.expectEqual(@as(usize, 16384), bf.index_rows);
++    try std.testing.expectEqual(layout.ikc_ring, i8l.index_rows);
++    try std.testing.expectEqual(layout.ikc_ring * c.index_dim * 2, i8l.layers[1].index.bytes);
++    // Past ikc_ring, savedBytes stops adding raw IKC rows while still adding KV + scales (+ pooled at ratio boundary).
++    const at_ring = try i8l.savedBytes(&c, layout.ikc_ring);
++    const past_ring = try i8l.savedBytes(&c, layout.ikc_ring + 1);
++    const kv_only = 2 * c.kv_heads * c.head_dim + 2 * c.kv_heads * 4;
++    try std.testing.expectEqual(kv_only + (if ((layout.ikc_ring + 1) % c.index_ratio == 0) c.index_dim * 2 else 0), past_ring - at_ring);
++    for (i8l.layers[0..c.layers]) |layer| {
++        const kv = [_]layout.Range{ layer.key, layer.value, layer.key_scale, layer.value_scale, layer.index, layer.pooled };
++        for (kv, 0..) |x, i| for (kv[i + 1 ..]) |y| {
++            if (x.bytes == 0 or y.bytes == 0) continue;
++            try std.testing.expect(x.offset + x.bytes <= y.offset or y.offset + y.bytes <= x.offset);
++        };
++    }
++}

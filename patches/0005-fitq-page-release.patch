@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nvmmonkey <nvmmonkey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:06:39 -0700
+Subject: [PATCH] fitq: release uploaded records' pages after load (RSS 34 GB -> <1 GB)
+
+After the load-time hash and device upload, release the host pages of every
+record that lives on the GPU (munmap/MADV_DONTNEED of hashed ranges,
+per-MoE-layer / dense-set drop, and releaseUploaded once loading finishes).
+Host-read records (PLE n-gram table, embedding) stay mapped with MADV_RANDOM.
+
+- Load-time hash reads via pread + explicit readahead instead of faulting the
+  mapping (TF_FITQ_HASH_READ=mmap restores the mapping path).
+- TF_FITQ_HASH_DROP=gpu: optional drop-behind of uploaded records while hashing.
+- TF_FITQ_PREFETCH=1: opt-in post-load pread prefetch of host-read records when
+  MemAvailable allows, using a tracked background thread with an atomic stop
+  flag joined in File.close() before closing the fd or freeing records.
+- TF_FITQ_RELEASE=0 keeps every page mapped (prior behaviour).
+- Includes EINTR retry in preadAll, non-Linux portability guards, and host unit
+  test covering releaseUploaded byte-exactness and prefetch/close lifecycle.
+---
+diff --git a/zig/src/core/fitq.zig b/zig/src/core/fitq.zig
+index 2bf57b7e7..07b6525f2 100644
+--- a/zig/src/core/fitq.zig
++++ b/zig/src/core/fitq.zig
+@@ -6,6 +6,7 @@ const st = @import("safetensors.zig");
+ const json = @import("fitq_json.zig");
+ const check = @import("fitq_check.zig");
+ const payload_checks = @import("fitq_payload.zig");
++pub const release = @import("fitq_release.zig");
+ 
+ pub const codes = @import("fitq_codes.zig");
+ pub const decode = @import("fitq_decode.zig");
+@@ -251,6 +252,8 @@ pub const File = struct {
+     partial: ?Partial,
+     snapshot: ?[]const u8,
+     weights_sha256: [32]u8,
++    prefetch_thread: ?std.Thread = null,
++    prefetch_stop: ?*std.atomic.Value(bool) = null,
+ 
+     /// Opens a `.fitq` file and runs every SPEC §3.4 header, layout, integrity and value check.
+     pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8, options: Options) !File {
+@@ -276,7 +279,14 @@ pub const File = struct {
+         defer gpa.free(digests);
+         const weights_sha256 = try payload_checks.integrity(head.text, head.meta, head.tensors, head.entries, digests, why);
+         const threads = @max(options.threads orelse default_threads, 1);
+-        try payload_checks.contents(gpa, head.entries, pay, digests, threads, why);
++        const rel = release.enabled() and map.section != null;
++        const by_pread = rel and release.hashPread();
++        try payload_checks.contents(gpa, head.entries, pay, digests, threads, .{
++            .unmap = rel and !by_pread,
++            .fd = if (by_pread) file.handle else -1,
++            .data = head.data,
++            .drop_gpu = by_pread and release.hashDropGpu(),
++        }, why);
+         const partial = try layerSet(a, head.meta, why);
+         try logSkipped(a, weights, head.skipped);
+         var names: st.Header = .empty;
+@@ -308,10 +318,105 @@ pub const File = struct {
+     }
+ 
+     pub fn close(self: *File, io: Io) void {
++        if (self.prefetch_stop) |stop| stop.store(true, .release);
++        if (self.prefetch_thread) |t| t.join();
++        if (self.prefetch_stop) |stop| self.base.arena.child_allocator.destroy(stop);
++        self.prefetch_thread = null;
++        self.prefetch_stop = null;
+         self.base.close(io);
+         self.* = undefined;
+     }
+ 
++    /// Whether this file's pages may be released (a real mapping and TF_FITQ_RELEASE not 0).
++    pub fn releasable(self: *const File) bool {
++        return self.base.map.section != null and release.enabled();
++    }
++
++    /// `r`'s parts out of this process and the page cache (its bytes were uploaded; a later read faults them back).
++    pub fn dropRecord(self: *const File, r: *const Record) void {
++        if (!self.releasable()) return;
++        const pay = self.base.map.memory[self.base.data..];
++        for (r.refs) |p| release.drop(self.base.map.memory.ptr, self.base.file.handle, pay[@intCast(p.offset)..][0..@intCast(p.nbytes)]);
++    }
++
++    /// After load, in a tracked background thread (cancelled and joined by `close()` before freeing records or closing
++    /// the fd): reads the host-read records (table, embedding) into the page cache so first lookups don't fault one by
++    /// one; skipped when MemAvailable is below their size + 2 GiB or TF_FITQ_PREFETCH is off. Returns the bytes asked for.
++    pub fn prefetchHost(self: *File) u64 {
++        if (!self.releasable() or !release.prefetchEnabled()) return 0;
++        return self.startPrefetch(true);
++    }
++
++    /// Starts the tracked background prefetch thread. `check_mem` skips when MemAvailable < kept + 2 GiB.
++    pub fn startPrefetch(self: *File, check_mem: bool) u64 {
++        if (!self.releasable() or self.prefetch_thread != null) return 0;
++        var kept: u64 = 0;
++        for (self.index.records) |*r| if (release.hostRole(r.role)) {
++            for (r.refs) |p| kept += p.nbytes;
++        };
++        if (kept == 0) return 0;
++        if (check_mem) {
++            if (release.memAvailable()) |av| if (av < kept + (2 << 30)) return 0;
++        }
++        const gpa = self.base.arena.child_allocator;
++        const stop = gpa.create(std.atomic.Value(bool)) catch return 0;
++        stop.* = .init(false);
++        const t = std.Thread.spawn(.{}, prefetchRun, .{ self.index.records, self.base.file.handle, @as(u64, self.base.data), stop }) catch {
++            gpa.destroy(stop);
++            return 0;
++        };
++        self.prefetch_stop = stop;
++        self.prefetch_thread = t;
++        return kept;
++    }
++
++    /// Reads the host-read records once with pread (a WILLNEED advice reads only one readahead window per call).
++    fn prefetchRun(recs: []const Record, fd: release.Fd, data: u64, stop: *const std.atomic.Value(bool)) void {
++        const pa = std.heap.page_allocator;
++        const buf = pa.alloc(u8, 4 << 20) catch return;
++        defer pa.free(buf);
++        for (recs) |*r| {
++            if (stop.load(.acquire)) return;
++            if (!release.hostRole(r.role)) continue;
++            for (r.refs) |p| {
++                var off: u64 = 0;
++                while (off < p.nbytes) {
++                    if (stop.load(.acquire)) return;
++                    const n: usize = @intCast(@min(p.nbytes - off, @as(u64, buf.len)));
++                    if (!release.preadAll(fd, buf[0..n], data + p.offset + off)) return;
++                    off += n;
++                }
++            }
++        }
++    }
++
++    /// After load: every record whose role the host does not read (`release.hostRole`) dropped as by `dropRecord`;
++    /// the host-read records marked MADV_RANDOM. Returns the bytes dropped and kept.
++    pub fn releaseUploaded(self: *const File) struct { dropped: u64, kept: u64 } {
++        var out: struct { dropped: u64, kept: u64 } = .{ .dropped = 0, .kept = 0 };
++        if (!self.releasable()) return .{ .dropped = 0, .kept = 0 };
++        const pay = self.base.map.memory[self.base.data..];
++        for (self.index.records) |*r| {
++            const host = release.hostRole(r.role);
++            for (r.refs) |p| {
++                const b = pay[@intCast(p.offset)..][0..@intCast(p.nbytes)];
++                if (host) {
++                    release.random(b);
++                    out.kept += b.len;
++                } else {
++                    release.drop(self.base.map.memory.ptr, self.base.file.handle, b);
++                    out.dropped += b.len;
++                }
++            }
++        }
++        for (self.index.skipped) |sk| for (sk.refs) |p| {
++            const b = pay[@intCast(p.offset)..][0..@intCast(p.nbytes)];
++            release.drop(self.base.map.memory.ptr, self.base.file.handle, b);
++            out.dropped += b.len;
++        };
++        return .{ .dropped = out.dropped, .kept = out.kept };
++    }
++
+     pub fn record(self: *const File, name: []const u8) ?*const Record {
+         return self.index.find(name);
+     }
+diff --git a/zig/src/core/fitq_payload.zig b/zig/src/core/fitq_payload.zig
+index 17f15ac3b..7c3c2cde5 100644
+--- a/zig/src/core/fitq_payload.zig
++++ b/zig/src/core/fitq_payload.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const json = @import("fitq_json.zig");
+ const check = @import("fitq_check.zig");
+ const codes = @import("fitq_codes.zig");
++const release = @import("fitq_release.zig");
+ 
+ const Record = check.Record;
+ const Entry = check.Entry;
+@@ -110,13 +111,13 @@ pub fn weightsSha256(header: []const u8, tensor_sha256: json.Node, tensors: json
+ }
+ 
+ /// Checks one record's tensor sha256 and value rules (scales, sign bits, pad bits, bool).
+-fn values(e: *const Entry, payload: []const u8, digest: [32]u8, why: *Why) ?Refusal {
++fn values(e: *const Entry, payload: []const u8, digest: [32]u8, why: *Why, rd: Read) ?Refusal {
+     var h = Sha256.init(.{});
+-    for (e.refs) |p| {
++    if (!rd.hash(e, &h)) for (e.refs) |p| {
+         const s = payload[@intCast(p.offset)..][0..@intCast(p.nbytes)];
+         var i: usize = 0;
+         while (i < s.len) : (i += 1 << 24) h.update(s[i..@min(s.len, i + (1 << 24))]);
+-    }
++    };
+     if (!std.mem.eql(u8, &h.finalResult(), &digest)) return refuse(why, error.TensorHashMismatch, "meta.tensor_sha256['{s}']: does not match the parts", .{e.name});
+     const r = e.record orelse return null;
+     for ([_][]const u8{ "s_row", "scale" }) |pn| {
+@@ -153,6 +154,44 @@ pub fn partBytes(r: *const Record, name: []const u8) []const u8 {
+     return &.{};
+ }
+ 
++/// How the payload hash reads the file (fitq_release.zig): through the mapping, or with pread (fd >= 0, `data` = the
++/// payload's file offset, `buf` a per-thread buffer) with explicit readahead one chunk ahead.
++const Read = struct {
++    fd: i32 = -1,
++    data: u64 = 0,
++    buf: ?[]u8 = null,
++
++    /// Hashes `e`'s parts with pread; false (nothing hashed) to use the mapping instead.
++    fn hash(rd: Read, e: *const Entry, h: *Sha256) bool {
++        const buf = rd.buf orelse return false;
++        if (rd.fd < 0) return false;
++        var tmp = Sha256.init(.{});
++        for (e.refs) |p| {
++            var off: u64 = rd.data + p.offset;
++            var left: u64 = p.nbytes;
++            while (left > 0) {
++                const n: usize = @intCast(@min(left, @as(u64, buf.len)));
++                if (left > n) release.fadviseWillNeed(rd.fd, off + n, @min(left - n, @as(u64, buf.len)));
++                if (!release.preadAll(rd.fd, buf[0..n], off)) return false;
++                tmp.update(buf[0..n]);
++                off += n;
++                left -= n;
++            }
++        }
++        h.* = tmp;
++        return true;
++    }
++};
++
++/// Payload check I/O options (fitq_release.zig): unmap after the check (mapping reads), or pread (fd >= 0) with an
++/// optional page-cache drop of device-uploaded records once checked.
++pub const Io = struct {
++    unmap: bool = false,
++    fd: i32 = -1,
++    data: u64 = 0,
++    drop_gpu: bool = false,
++};
++
+ const Job = struct {
+     records: []const Entry,
+     payload: []const u8,
+@@ -160,23 +199,33 @@ const Job = struct {
+     next: std.atomic.Value(usize) = .init(0),
+     results: []?Refusal,
+     whys: []Why,
++    io: Io = .{},
+ 
+     fn run(job: *Job) void {
++        const pa = std.heap.page_allocator;
++        const buf: ?[]u8 = if (job.io.fd >= 0) pa.alloc(u8, 8 << 20) catch null else null;
++        defer if (buf) |b| pa.free(b);
++        const rd: Read = .{ .fd = job.io.fd, .data = job.io.data, .buf = buf };
+         while (true) {
+             const i = job.next.fetchAdd(1, .monotonic);
+             if (i >= job.records.len) return;
+-            job.results[i] = values(&job.records[i], job.payload, job.digests[i], &job.whys[i]);
++            const e = &job.records[i];
++            job.results[i] = values(e, job.payload, job.digests[i], &job.whys[i], rd);
++            if (job.io.unmap) for (e.refs) |p| release.unmap(job.payload[@intCast(p.offset)..][0..@intCast(p.nbytes)]);
++            if (job.io.drop_gpu and job.io.fd >= 0 and !release.hostRole(e.role))
++                for (e.refs) |p| release.fadviseDontNeed(job.io.fd, job.io.data + p.offset, p.nbytes);
+         }
+     }
+ };
+ 
+-/// Every record's payload rules on up to `threads` threads in payload order.
+-pub fn contents(gpa: std.mem.Allocator, records: []const Entry, payload: []const u8, digests: []const [32]u8, threads: usize, why: ?*Why) !void {
++/// Every record's payload rules on up to `threads` threads in payload order; `unmap`: each record's pages leave this
++/// process's mapping once checked (only for a real file mapping, never a heap copy).
++pub fn contents(gpa: std.mem.Allocator, records: []const Entry, payload: []const u8, digests: []const [32]u8, threads: usize, io: Io, why: ?*Why) !void {
+     const results = try gpa.alloc(?Refusal, records.len);
+     defer gpa.free(results);
+     const whys = try gpa.alloc(Why, records.len);
+     defer gpa.free(whys);
+-    var job: Job = .{ .records = records, .payload = payload, .digests = digests, .results = results, .whys = whys };
++    var job: Job = .{ .records = records, .payload = payload, .digests = digests, .results = results, .whys = whys, .io = io };
+     const pool = try gpa.alloc(?std.Thread, @max(threads, 1) - 1);
+     defer gpa.free(pool);
+     for (pool) |*t| t.* = std.Thread.spawn(.{}, Job.run, .{&job}) catch null;
+diff --git a/zig/src/core/fitq_release.zig b/zig/src/core/fitq_release.zig
+new file mode 100644
+index 000000000..21f343fa4
+--- /dev/null
++++ b/zig/src/core/fitq_release.zig
+@@ -0,0 +1,136 @@
++//! Page release for a mapped `.fitq` file (Linux). The host reads only a few records after load (the PLE n-gram table and
++//! the embedding rows); every other record is uploaded to the device once. Releasing the uploaded records' pages (this
++//! process's page-table entries with MADV_DONTNEED, then their page cache with POSIX_FADV_DONTNEED) keeps the resident set
++//! to the host-read records, and unmapping each record right after its load-time hash keeps the load's mapped set small.
++//! A released page that is read again faults back in from the file: release changes memory use, never bytes.
++//! Opt-out: TF_FITQ_RELEASE=0 (keeps the whole file mapped, as before).
++const std = @import("std");
++const builtin = @import("builtin");
++const linux = std.os.linux;
++const on = builtin.os.tag == .linux;
++pub const Fd = if (on) linux.fd_t else i32;
++
++/// False when TF_FITQ_RELEASE is 0/off/false or off Linux.
++pub fn enabled() bool {
++    if (!on) return false;
++    if (std.c.getenv("TF_FITQ_RELEASE")) |v| {
++        const s = std.mem.span(v);
++        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false")) return false;
++    }
++    return true;
++}
++
++/// Roles the host reads after load (SPEC §8.1 roles): kept mapped and in the page cache.
++pub fn hostRole(role: []const u8) bool {
++    const keep = [_][]const u8{ "table", "table_const", "embedding" };
++    for (keep) |k| if (std.mem.eql(u8, role, k)) return true;
++    return false;
++}
++
++fn pageSpan(bytes: []const u8) struct { lo: usize, len: usize } {
++    const page = std.heap.pageSize();
++    const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
++    const hi = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
++    return .{ .lo = lo, .len = hi - lo };
++}
++
++/// This process's page-table entries for `bytes` (rounded out to pages); the page cache keeps the pages.
++pub fn unmap(bytes: []const u8) void {
++    if (comptime !on) return;
++    if (bytes.len == 0) return;
++    const s = pageSpan(bytes);
++    _ = linux.madvise(@ptrFromInt(s.lo), s.len, linux.MADV.DONTNEED);
++}
++
++/// `bytes` (inside a mapping of `fd` that starts at file offset 0 at `base`) out of this process and out of the page
++/// cache. The kernel drops only whole pages inside the range from the cache, so a neighbour's shared page stays cached.
++pub fn drop(base: [*]const u8, fd: Fd, bytes: []const u8) void {
++    if (comptime !on) return;
++    if (bytes.len == 0) return;
++    unmap(bytes);
++    const off = @intFromPtr(bytes.ptr) - @intFromPtr(base);
++    _ = linux.fadvise(fd, @intCast(off), @intCast(bytes.len), linux.POSIX_FADV.DONTNEED);
++}
++
++/// `bytes` marked read in no order (no readahead around a fault): a table's rows.
++pub fn random(bytes: []const u8) void {
++    if (comptime !on) return;
++    if (bytes.len == 0) return;
++    const s = pageSpan(bytes);
++    _ = linux.madvise(@ptrFromInt(s.lo), s.len, linux.MADV.RANDOM);
++}
++
++/// Load-time hash reads (SPEC §3.4 payload checks): `pread` (default with release on: no mapping, explicit readahead,
++/// so a load under memory pressure streams instead of thrashing mapped read-around pages) or `mmap` (the mapping, as
++/// before). TF_FITQ_HASH_READ=mmap|pread.
++pub fn hashPread() bool {
++    if (std.c.getenv("TF_FITQ_HASH_READ")) |v| return !std.mem.eql(u8, std.mem.span(v), "mmap");
++    return true;
++}
++
++/// TF_FITQ_HASH_DROP=gpu: drop a device-uploaded record's page cache right after its hash (the upload reads it again
++/// from the file); default none (the kernel keeps what fits).
++pub fn hashDropGpu() bool {
++    if (std.c.getenv("TF_FITQ_HASH_DROP")) |v| return std.mem.eql(u8, std.mem.span(v), "gpu");
++    return false;
++}
++
++/// TF_FITQ_PREFETCH=1 turns on the post-load read-back of the host-read records (table, embedding). Off by default:
++/// under memory pressure (table larger than what the kernel keeps) it evicts the hot rows and slows the first minutes
++/// (measured: think 79 vs 196 tok/s right after a cold start with 24 GiB left); worth it when the table fits.
++pub fn prefetchEnabled() bool {
++    if (std.c.getenv("TF_FITQ_PREFETCH")) |v| {
++        const s = std.mem.span(v);
++        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "true");
++    }
++    return false;
++}
++
++/// Reads `buf.len` bytes at `off`; false on any error or short file. Retries on EINTR.
++pub fn preadAll(fd: Fd, buf: []u8, off: u64) bool {
++    if (comptime !on) return false;
++    var done: usize = 0;
++    while (done < buf.len) {
++        const rc = linux.pread(fd, buf.ptr + done, buf.len - done, @intCast(off + @as(u64, done)));
++        const n: isize = @bitCast(rc);
++        if (n < 0) {
++            if (linux.errno(rc) == .INTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        done += @intCast(n);
++    }
++    return true;
++}
++
++pub fn fadviseWillNeed(fd: Fd, off: u64, len: u64) void {
++    if (comptime !on) return;
++    if (len == 0) return;
++    _ = linux.fadvise(fd, @intCast(off), @intCast(len), linux.POSIX_FADV.WILLNEED);
++}
++
++pub fn fadviseDontNeed(fd: Fd, off: u64, len: u64) void {
++    if (comptime !on) return;
++    if (len == 0) return;
++    _ = linux.fadvise(fd, @intCast(off), @intCast(len), linux.POSIX_FADV.DONTNEED);
++}
++
++/// MemAvailable from /proc/meminfo in bytes; null when unreadable.
++pub fn memAvailable() ?u64 {
++    if (comptime !on) return null;
++    const fd_rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0);
++    const fdi: isize = @bitCast(fd_rc);
++    if (fdi < 0) return null;
++    const fd: linux.fd_t = @intCast(fdi);
++    defer _ = linux.close(fd);
++    var buf: [4096]u8 = undefined;
++    const rc = linux.read(fd, &buf, buf.len);
++    const n: isize = @bitCast(rc);
++    if (n <= 0) return null;
++    const text = buf[0..@intCast(n)];
++    const key = "MemAvailable:";
++    const at = std.mem.indexOf(u8, text, key) orelse return null;
++    var it = std.mem.tokenizeAny(u8, text[at + key.len ..], " \n");
++    const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
++    return kb * 1024;
++}
+diff --git a/zig/src/core/fitq_test.zig b/zig/src/core/fitq_test.zig
+index ae8413f36..0595a1bf3 100644
+--- a/zig/src/core/fitq_test.zig
++++ b/zig/src/core/fitq_test.zig
+@@ -393,3 +393,25 @@ test "FITQ 1.0 reader: multi-threaded payload check passes valid files and refus
+     try std.testing.expectError(error.TensorHashMismatch, fitq.File.open(std.testing.allocator, io, try tmpPath(&buf, tmp, "bad.fitq"), .{ .threads = 16, .why = &why }));
+     try std.testing.expect(std.mem.indexOf(u8, why.text(), "meta.tensor_sha256['m.t3']") != null);
+ }
++
++test "FITQ 1.0 reader: page release preserves bytes and tracked prefetch joins cleanly on close" {
++    const io = std.testing.io;
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var f = try fixture.standard(a);
++    try tmp.dir.writeFile(io, .{ .sub_path = "rel.fitq", .data = try f.image(.{}) });
++    var buf: [128]u8 = undefined;
++    var file = try fitq.File.open(std.testing.allocator, io, try tmpPath(&buf, tmp, "rel.fitq"), .{ .threads = 4 });
++    // Snapshot record bytes before release, release uploaded pages, start background prefetch, and immediately close.
++    const rec = file.record("m.t3").?;
++    const before = try a.dupe(u8, rec.parts.streams);
++    _ = file.releaseUploaded();
++    try std.testing.expectEqualSlices(u8, before, rec.parts.streams);
++    _ = file.startPrefetch(false);
++    // Repeated startPrefetch must be idempotent (never spawn a second thread or leak stop state).
++    try std.testing.expectEqual(@as(u64, 0), file.startPrefetch(false));
++    file.close(io);
++}
+diff --git a/zig/src/families/qwen4/cuda_fitq.zig b/zig/src/families/qwen4/cuda_fitq.zig
+index d5a283192..82fbb05b2 100644
+--- a/zig/src/families/qwen4/cuda_fitq.zig
++++ b/zig/src/families/qwen4/cuda_fitq.zig
+@@ -391,6 +391,8 @@ pub fn Engine(comptime C: type) type {
+             }
+             try stream.synchronize();
+             stg_off = 0;
++            // The dense records are on the device now: their file pages leave this process and the page cache.
++            for (dense_names) |name| if (file.record(name)) |rec| file.dropRecord(rec);
+ 
+             // Pre-plan fused 2-matrix FITQ calls for shared-input pairs (GDN qkv+z, PLE key+value).
+             // fdense.Kit coalesces same-(k, isign, rot_in) pairs into 1 RHT+A8 quant produce and 1 launch.
+@@ -533,6 +535,11 @@ pub fn Engine(comptime C: type) type {
+                     }
+                     try stream.synchronize();
+                     stg_off = 0;
++                    // Layer l's experts are on the device: drop their file pages so the load's resident set stays one layer.
++                    for (0..c.experts) |e| {
++                        if (file.record(try std.fmt.bufPrint(&buf, "{s}layers.{d}.mlp.experts.{d}.gate_up", .{ pre, l, e }))) |rec| file.dropRecord(rec);
++                        if (file.record(try std.fmt.bufPrint(&buf, "{s}layers.{d}.mlp.experts.{d}.down", .{ pre, l, e }))) |rec| file.dropRecord(rec);
++                    }
+ 
+                     const owned = try fmoe.Owned.init(d, stream, a, gu_mats, gu_signs, dn_mats, dn_signs);
+                     layers[l] = .{ .weights = layer_buf, .owned = owned };
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index ac44de855..adb13b16a 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -469,6 +469,12 @@ pub fn Engine(comptime G: type) type {
+             if (use_fitq) {
+                 if (!@hasDecl(G, "loadFitq")) return error.Qwen4RoutedLayer;
+                 try e.gpu.loadFitq(a, &e.reader, e.weights.fitq_matrices.items, e.plan.rows, p);
++                // Every uploaded record's pages out of the process and the page cache; table + embedding stay (MADV_RANDOM).
++                if (e.reader.fitq) |*f| if (f.releasable()) {
++                    const rel = f.releaseUploaded();
++                    const prefetched = f.prefetchHost();
++                    std.log.info("fitq: released {d:.2} GiB of uploaded records' pages; host-read records {d:.2} GiB kept (MADV_RANDOM), {d:.2} GiB prefetching (TF_FITQ_PREFETCH=1); TF_FITQ_RELEASE=0 keeps all", .{ @as(f64, @floatFromInt(rel.dropped)) / (1 << 30), @as(f64, @floatFromInt(rel.kept)) / (1 << 30), @as(f64, @floatFromInt(prefetched)) / (1 << 30) });
++                };
+             } else if (e.c.experts > 0) {
+                 if (use_tfp6) {
+                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
